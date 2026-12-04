@@ -888,6 +888,11 @@ impl McpRuntime {
         self.lock().server.commit_engine().active_tx(tx_id).cloned()
     }
 
+    /// The engine's GC pin key of tx `tx_id`.
+    pub fn tx_pin_key(&self, tx_id: u64) -> String {
+        self.lock().server.tx_pin_key(tx_id)
+    }
+
     /// Open engine txs right now.
     pub fn open_tx_count(&self) -> usize {
         self.lock().server.commit_engine().active_tx_count()
@@ -1778,8 +1783,18 @@ impl RepoHandle {
         };
         let id = call.id.clone();
         let committer = self.mcp().committer();
+        // The tx's own GC pins (#284): the landed commit releases the engine pin atomically, and
+        // the durable lease pin (released by `finish_committed_tx` right after) never keeps a
+        // pinned read index of the base alive.
         let preconditions = CommitPreconditions {
             required_tested_snapshot: queued_test.map(|pass| pass.tested_snapshot.clone()),
+            release_pins: vec![self.mcp().tx_pin_key(tx_id)],
+            exclude_pins: self
+                .mcp()
+                .lease_of(tx_id)
+                .map(|link| link.durable_tx_id)
+                .into_iter()
+                .collect(),
         };
         let outcome = committer.two_phase_commit_scoped(
             runtime,

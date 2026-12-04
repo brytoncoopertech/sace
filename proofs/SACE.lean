@@ -35,3 +35,4 @@ import SACE.ScratchGC
 import SACE.BlobGC
 import SACE.TestGate
 import SACE.GitExportSafety
+import SACE.PinnedIndexes

@@ -49,8 +49,8 @@ pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
 pub use store::{
-    DeltaCommit, ExportProvenance, GitSyncLanding, MemoryStore, ObjectStore, StoreError,
-    normalized_git_sha,
+    CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding, MemoryStore, ObjectStore,
+    StoreError, normalized_git_sha,
 };
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 

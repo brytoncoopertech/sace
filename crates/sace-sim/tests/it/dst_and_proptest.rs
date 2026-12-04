@@ -966,7 +966,7 @@ fn merge_tolerates_baseline_scope_collision_but_rejects_new_duplicates() {
 /// materialized base, a materialized index off every HEAD only as a base, no leaked rows.
 #[test]
 fn dst_overlay_head_indexes_match_oracles_on_every_read() {
-    use sace_engine::{DeltaCommit, SearchFilter};
+    use sace_engine::{CommitPins, DeltaCommit, SearchFilter};
     use sace_model::{Commit, DependencyEdge, EdgeKind, SymbolVersion};
 
     type Heads = BTreeMap<String, (String, Snapshot)>;
@@ -1270,6 +1270,7 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
                 delta_symbols: &delta_symbols,
                 delta_containers: &delta_containers,
                 deleted_containers: &deleted,
+                pins: CommitPins::NONE,
             })
             .unwrap()
     }

@@ -36,6 +36,7 @@
 #        ./check.sh git_export_safety Model 35: Git bridge export safety: receipt ordering, owner-guarded branch isolation, off-lock network Git (#219)
 #        ./check.sh test_gate   Model 36: fail-closed transactional test gate for queued run_tests (durable gate, tested-snapshot precondition, atomic clear) (#241)
 #        ./check.sh blob_gc     Model 37: safe GC of content-addressed upload blobs (lease gate vs sweep, grace period, no dangling reference) (#181)
+#        ./check.sh pinned_indexes Model 38: pinned-base SQLite HEAD index lifecycle & overlay reuse (atomic own-pin release, shared pin overlay, prune on unpin) (#284)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #        ./check.sh itf        fresh unscripted Quint ITF commit traces (random seeds) replayed in Rust (ITF_SEEDS, ITF_STEPS)
 #
@@ -1042,6 +1043,25 @@ check_blob_gc() {
   echo
 }
 
+check_pinned_indexes() {
+  local f=pinned_indexes.qnt
+  echo "#### Model 38: pinned-base SQLite HEAD index lifecycle & overlay reuse ($f) (#284)"
+  tlc "$f" "real: all 7 invariants (exhaustive)"                     pinned_indexes_real "invAll" ok
+  tlc "$f" "bug: no pin overlay       -> pinned base unindexed"      pinned_indexes_bug_no_pin_overlay "pinnedIndexed" violation
+  tlc "$f" "bug: no pin overlay       -> reads still exact"          pinned_indexes_bug_no_pin_overlay "readsExact overlayBaseLive noOrphanIndex" ok
+  tlc "$f" "bug: pin overlay after delta -> stale pinned reads"      pinned_indexes_bug_pin_overlay_after_delta "readsExact" violation
+  tlc "$f" "bug: own pin counts       -> throwaway overlay"          pinned_indexes_bug_own_pin_counts "noThrowawayOverlay" violation
+  tlc "$f" "bug: own pin counts       -> reads still exact"          pinned_indexes_bug_own_pin_counts "readsExact pinnedIndexed" ok
+  tlc "$f" "bug: release before CAS   -> failed commit loses pin"    pinned_indexes_bug_release_before_cas "failedCommitKeepsPin" violation
+  tlc "$f" "bug: prune ignores pins   -> pinned base unindexed"      pinned_indexes_bug_prune_ignores_pins "pinnedIndexed" violation
+  tlc "$f" "bug: no prune on unpin    -> orphan pin overlay"         pinned_indexes_bug_no_prune_on_unpin "noOrphanIndex" violation
+  tlc "$f" "reachable: two pins share ONE overlay"                   pinned_indexes_real "not(obsSharedPinOverlay)" violation
+  tlc "$f" "reachable: pinned base indexed after 2 main commits"     pinned_indexes_real "not(obsPinnedBaseIndexedAfterTwoCommits)" violation
+  tlc "$f" "reachable: oversized pin-only overlay dropped"           pinned_indexes_real "not(obsBudgetDrop)" violation
+  tlc "$f" "reachable: 3 sequential commits, no overlay"             pinned_indexes_real "not(obsSequentialNoOverlay)" violation
+  echo
+}
+
 check_scratch_gc() {
   local f=scratch_gc.qnt
   echo "#### Model 34: dead-PID & stale scratch / cargo-target GC ($f) (#231)"
@@ -1127,9 +1147,10 @@ case "$which" in
   scratch_gc) check_scratch_gc ;;
   test_gate) check_test_gate ;;
   blob_gc)   check_blob_gc ;;
+  pinned_indexes) check_pinned_indexes ;;
   git_export_safety) check_git_export_safety ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_test_gate; check_git_export_safety; check_merge; check_commit; check_warnings; check_itf ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, test_gate, git_export_safety, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_merge; check_commit; check_warnings; check_itf ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

@@ -711,7 +711,15 @@ fn five_thousand_symbol_sqlite_phase2_cas_delta_lands_under_10ms() {
             (&measured_ready, &measured_checked, false, &mut orthogonal),
         ] {
             let t = bench_timer();
-            let out = phase2_cas_delta(&mut *s, &RuleAdapter, ready, checked, &meta).unwrap();
+            let out = phase2_cas_delta(
+                &mut *s,
+                &RuleAdapter,
+                ready,
+                checked,
+                &meta,
+                sace_engine::CommitPins::NONE,
+            )
+            .unwrap();
             samples.push(t.elapsed());
             match out {
                 Phase2DeltaOutcome::Landed { fast_forward, .. } => {

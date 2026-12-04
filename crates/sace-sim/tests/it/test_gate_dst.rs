@@ -200,6 +200,7 @@ impl World {
                 );
                 CommitPreconditions {
                     required_tested_snapshot: gate,
+                    ..CommitPreconditions::default()
                 }
             }
         };

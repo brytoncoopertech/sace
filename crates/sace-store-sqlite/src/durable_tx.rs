@@ -330,11 +330,15 @@ impl SqliteStore {
             params![row.tx_id, row.base_snapshot_id],
         )
         .map_err(backend)?;
-        tx.execute(
-            "DELETE FROM gc_pins WHERE pin_id = ?1 AND snapshot_id != ?2",
-            params![row.tx_id, row.base_snapshot_id],
-        )
-        .map_err(backend)?;
+        let moved = tx
+            .execute(
+                "DELETE FROM gc_pins WHERE pin_id = ?1 AND snapshot_id != ?2",
+                params![row.tx_id, row.base_snapshot_id],
+            )
+            .map_err(backend)?;
+        if moved > 0 {
+            SqliteStore::prune_pinned_indexes_in_tx(&tx)?;
+        }
         tx.commit().map_err(backend)
     }
 
@@ -421,6 +425,8 @@ impl SqliteStore {
             .map_err(backend)?;
         tx.execute("DELETE FROM gc_pins WHERE pin_id = ?1", params![tx_id])
             .map_err(backend)?;
+        // The read index kept only for this tx's pin goes with it (#284).
+        SqliteStore::prune_pinned_indexes_in_tx(&tx)?;
         tx.commit().map_err(backend)?;
         Ok(Some(row))
     }
@@ -466,6 +472,8 @@ impl SqliteStore {
             params![now],
         )
         .map_err(backend)?;
+        // Read indexes kept only for the reaped pins go with them (#284).
+        SqliteStore::prune_pinned_indexes_in_tx(&tx)?;
         tx.commit().map_err(backend)?;
         Ok(expired)
     }

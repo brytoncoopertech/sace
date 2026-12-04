@@ -14,7 +14,7 @@
 
 use crate::adapter::LanguageAdapter;
 use crate::graph_audit::{UnresolvedRatchet, check_unresolved_ratchet};
-use crate::store::{DeltaCommit, ObjectStore, StoreError};
+use crate::store::{CommitPins, DeltaCommit, ObjectStore, StoreError};
 use sace_model::{
     AgentId, Commit, CommitId, Container, ContainerId, Contract, Diagnostic, RefName, ScopeKey,
     Snapshot, SymbolId, SymbolVersion,
@@ -2959,6 +2959,9 @@ impl CommitEngine {
         let tx = reanalyze_tx_delta(store, adapter, self.tx(tx_id)?)?;
         let mut check_snap_id = tx.base_snapshot_id.clone();
         let mut retries = 0u32;
+        // The tx's own GC pin is released inside the landing commit (#284): a store keeping
+        // pinned read indexes never builds one for a base only this closing tx still pins.
+        let own_pin = [self.pin_key(tx_id)];
         loop {
             // Phase 1 (O(k) closure slice, outside write lock)
             let checked = phase1_check_delta(store, adapter, &tx, &check_snap_id)?;
@@ -2970,6 +2973,7 @@ impl CommitEngine {
                 &checked,
                 meta,
                 &self.caller_policy_scope,
+                CommitPins::releasing(&own_pin),
                 |_, _| Ok((self.policy.clone(), self.test_classifier)),
             ) {
                 Ok(Phase2DeltaOutcome::Landed { commit, .. }) => {
@@ -3507,13 +3511,16 @@ fn delta_is_stale(
 /// - Otherwise stamps `next_seq` and lands ONLY the `k` changed symbols / containers through
 ///   `ObjectStore::commit_delta_full` (a lost ref race is `Err(Store(CasFailed))`).
 ///
-/// The tx's GC pin is NOT released here; its owner releases it once the tx is closed.
+/// The tx's GC pins in `pins.release` ([`CommitPins`]) are released in the same atomic step as
+/// a landed commit (and kept otherwise); any other pin of the tx is its owner's to release once
+/// the tx is closed.
 pub fn phase2_cas_delta(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     tx: &TxHandle,
     checked_delta: &CheckedDeltaTx,
     meta: &CommitMeta,
+    pins: CommitPins<'_>,
 ) -> Result<Phase2DeltaOutcome, CommitError> {
     phase2_cas_delta_with_policy(
         store,
@@ -3522,6 +3529,7 @@ pub fn phase2_cas_delta(
         checked_delta,
         meta,
         &sace_model::CallerPolicyScope::unrestricted_admin(),
+        pins,
         |_, _| {
             Ok((
                 sace_model::RepoPolicy::default(),
@@ -3921,8 +3929,15 @@ impl CommitEngine {
 
 /// Lands a split commit with policy read from the same snapshot used for CAS.
 ///
+/// `pins` are the committing tx's own GC pins ([`CommitPins`]): `release` ones are dropped in
+/// the same atomic step as the landed commit and kept when it is refused or loses its CAS.
+///
 /// # Errors
 /// Returns any commit error, including policy load failures and policy denials.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the phase-2 inputs plus the committing tx's own pins; a struct would only rename them"
+)]
 pub fn phase2_cas_delta_with_policy(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -3930,6 +3945,7 @@ pub fn phase2_cas_delta_with_policy(
     checked_delta: &CheckedDeltaTx,
     meta: &CommitMeta,
     caller: &sace_model::CallerPolicyScope,
+    pins: CommitPins<'_>,
     load_policy: impl FnOnce(
         &dyn ObjectStore,
         &str,
@@ -4159,6 +4175,7 @@ pub fn phase2_cas_delta_with_policy(
         delta_symbols: &delta_syms,
         delta_containers: &delta_ctrs,
         deleted_containers: ops.deleted,
+        pins,
     })?;
     Ok(Phase2DeltaOutcome::Landed {
         commit: final_commit,

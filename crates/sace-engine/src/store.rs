@@ -44,6 +44,47 @@ pub struct DeltaCommit<'a> {
     pub delta_containers: &'a BTreeMap<ContainerId, Container>,
     /// Containers absent from the new snapshot (still intact in every parent snapshot).
     pub deleted_containers: &'a BTreeSet<ContainerId>,
+    /// GC pins held by the committing tx itself (`models/pinned_indexes.qnt`).
+    pub pins: CommitPins<'a>,
+}
+
+/// GC pins (`pin_snapshot` ids) the committing tx holds on its own behalf (#284).
+///
+/// A store that keeps read indexes for pinned snapshots (`SqliteStore`'s pinned overlays) must
+/// not keep one alive for the committing tx: it is closing. `release` pins are dropped in the
+/// SAME atomic step as a landed commit (a refused / lost-CAS commit keeps them, so the open tx
+/// stays GC-safe); `exclude` pins belong to another record the host closes right after (a
+/// durable lease row) and are only ignored, never released here. Stores without such indexes
+/// release `release` after the commit lands and otherwise ignore both.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommitPins<'a> {
+    /// Released atomically with a landed commit.
+    pub release: &'a [String],
+    /// Ignored when deciding which snapshots still need a pinned read index.
+    pub exclude: &'a [String],
+}
+
+impl<'a> CommitPins<'a> {
+    /// No pin is the committing tx's own (Git syncs, ref fast-forwards, tests).
+    pub const NONE: CommitPins<'static> = CommitPins {
+        release: &[],
+        exclude: &[],
+    };
+
+    /// Pins released by (`release`) a landed commit.
+    #[must_use]
+    pub const fn releasing(release: &'a [String]) -> Self {
+        CommitPins {
+            release,
+            exclude: &[],
+        }
+    }
+
+    /// Whether `pin_id` is one of the committing tx's own pins.
+    #[must_use]
+    pub fn owns(&self, pin_id: &str) -> bool {
+        self.release.iter().chain(self.exclude).any(|p| p == pin_id)
+    }
 }
 
 /// How a Git sync's commit reaches its ref (see [`ObjectStore::commit_git_sync`]).
@@ -677,7 +718,7 @@ pub trait ObjectStore: Send + Sync {
                 "container deletion is unsupported by this store's commit_delta".into(),
             ));
         }
-        self.commit_delta(
+        let cid = self.commit_delta(
             delta.ref_name,
             delta.expected_parent_commit,
             delta.parent_snapshot_id,
@@ -685,7 +726,12 @@ pub trait ObjectStore: Send + Sync {
             delta.commit.clone(),
             delta.delta_symbols,
             delta.delta_containers,
-        )
+        )?;
+        // Landed: the committing tx's own pins go (a failed commit returned above, keeping them).
+        for pin in delta.pins.release {
+            self.unpin(pin);
+        }
+        Ok(cid)
     }
 
     /// Land a Git sync (#246) as ONE step: the commit write / ref CAS of `landing`, then
@@ -1130,6 +1176,7 @@ pub fn commit_snapshot_onto_recording_git(
             delta_symbols: &delta.symbols,
             delta_containers: &delta.containers,
             deleted_containers: &delta.deleted_containers,
+            pins: CommitPins::NONE,
         };
         match git_sha {
             Some(sha) => store.commit_git_sync(GitSyncLanding::Delta(delta_commit), sha)?,

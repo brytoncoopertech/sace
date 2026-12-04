@@ -7,8 +7,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::{
-    DeltaCommit, ExportProvenance, GitSyncLanding, ObjectStore, ScoredSymbol, SearchFilter,
-    StoreError,
+    CommitPins, DeltaCommit, ExportProvenance, GitSyncLanding, ObjectStore, ScoredSymbol,
+    SearchFilter, StoreError,
 };
 use sace_model::{
     Commit, CommitId, Container, ContainerId, EdgeKind, RefName, ScopeKey, Snapshot, SnapshotId,
@@ -93,6 +93,10 @@ const MASK_SYM: i64 = 0;
 
 /// `head_overlay_masks.kind` of a container id an overlay hides from its base index (#77).
 const MASK_CTR: i64 = 1;
+
+/// Key (made unique by `fresh_index_key`) of the ONE overlay that keeps a GC-pinned parent
+/// snapshot indexed when its ref advances past it (#284).
+const PIN_OVERLAY_KEY: &str = "__pin";
 
 /// Overlays with at most this many symbol rows are never materialized (#77).
 const OVERLAY_MIN_MATERIALIZE_ROWS: i64 = 2_048;
@@ -307,6 +311,12 @@ pub struct StoreStats {
     pub disk_container_blobs: usize,
     pub disk_commits: usize,
     pub active_pins: usize,
+    /// Materialized HEAD indexes (`head_refs_synced`).
+    #[serde(default)]
+    pub head_indexes: usize,
+    /// Overlay HEAD indexes (`head_overlays`), including pinned-base overlays (#284).
+    #[serde(default)]
+    pub head_overlays: usize,
 }
 
 /// Persistent `SQLite` WAL MVCC store with O(k) delta commits, FTS5 trigram search, reverse-edge
@@ -673,6 +683,8 @@ impl SqliteStore {
                 snapshot_id TEXT NOT NULL,
                 PRIMARY KEY (pin_id, snapshot_id)
             ) WITHOUT ROWID;
+            -- Pinned-base read indexes (#284) ask which pins hold one snapshot.
+            CREATE INDEX IF NOT EXISTS idx_gc_pins_snap ON gc_pins(snapshot_id);
             ",
         )
         .map_err(|e| StoreError::SnapshotNotFound(format!("sqlite schema init failed: {e}")))?;
@@ -731,7 +743,16 @@ impl SqliteStore {
             disk_container_blobs: count("container_blobs"),
             disk_commits: count("commits"),
             active_pins: count("gc_pins"),
+            head_indexes: count("head_refs_synced"),
+            head_overlays: count("head_overlays"),
         }
+    }
+
+    /// Whether reads of `snapshot_id` are answered by a HEAD index (materialized, or an overlay
+    /// over one: a ref HEAD, or a GC-pinned base kept indexed, #284) rather than by the
+    /// delta-chain fallback. Answers are identical either way; only their cost differs.
+    pub fn has_head_index(&self, snapshot_id: &str) -> Result<bool, StoreError> {
+        Ok(Self::head_idx(&self.read_conn(), snapshot_id)?.is_some())
     }
 
     /// Check if `snapshot_id` currently matches a materialized `head_*` index for some ref.
@@ -885,14 +906,21 @@ impl SqliteStore {
     /// - pre-#74 per-ref duplicates of one materialized index are down to one where `dedupe`
     ///   says and at snapshots no ref's HEAD is at; overlays over a dropped duplicate move to the
     ///   survivor;
-    /// - an overlay survives only at a ref HEAD with no materialized index, at most one per
-    ///   snapshot, over a live base;
-    /// - a materialized index survives at a ref HEAD, or while an overlay is layered on it.
+    /// - an overlay survives only at a ref HEAD or a GC-pinned snapshot (#284) with no
+    ///   materialized index, at most one per snapshot, over a live base; a pin-only overlay that
+    ///   outgrew its base ([`Self::overlay_outgrew_base`]) is dropped instead (its pinned reads
+    ///   take the exact delta-chain fallback): a pin never costs a full index copy;
+    /// - a materialized index survives at a ref HEAD or a GC-pinned snapshot (#284: kept, never
+    ///   copied), or while an overlay is layered on it.
+    ///
+    /// Callers run it whenever a ref moves or a pin goes (`unpin`, `narrow_pin`, closed / reaped
+    /// durable txs), so an overlay kept only for a pin is reclaimed with its last pin.
     fn prune_head_indexes_in_tx(
         tx: &rusqlite::Transaction<'_>,
         dedupe: Dedupe<'_>,
     ) -> Result<(), StoreError> {
         let heads = Self::ref_head_snapshots(tx)?;
+        let pinned = Self::pinned_snapshots(tx)?;
         let materialized: Vec<(String, SnapshotId)> = {
             let mut stmt = tx
                 .prepare_cached(
@@ -946,18 +974,28 @@ impl SqliteStore {
         let mut served: BTreeSet<SnapshotId> = survivor.keys().cloned().collect();
         let mut bases: BTreeSet<String> = BTreeSet::new();
         for (ov, base, sid) in overlays {
-            if heads.contains(&sid) && live_keys.contains(&base) && served.insert(sid) {
+            let wanted = heads.contains(&sid)
+                || (pinned.contains(&sid) && !Self::overlay_outgrew_base(tx, &ov, &base)?);
+            if wanted && live_keys.contains(&base) && served.insert(sid) {
                 bases.insert(base);
             } else {
                 Self::drop_head_index_in_tx(tx, &ov)?;
             }
         }
         for (sid, key) in survivor {
-            if !heads.contains(&sid) && !bases.contains(&key) {
+            if !heads.contains(&sid) && !pinned.contains(&sid) && !bases.contains(&key) {
                 Self::drop_head_index_in_tx(tx, &key)?;
             }
         }
         Ok(())
+    }
+
+    /// [`Self::prune_head_indexes_in_tx`] after GC pins were released inside `tx` (#284): drops
+    /// the overlays only those pins kept alive (and a materialized base only they layered on).
+    pub(crate) fn prune_pinned_indexes_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<(), StoreError> {
+        Self::prune_head_indexes_in_tx(tx, Dedupe::Nowhere)
     }
 
     /// Write the full `snapshot_symbols` / `snapshot_containers` rows of delta snapshot
@@ -2750,6 +2788,63 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Every snapshot a GC pin holds (one scan of `gc_pins`): their overlays are kept (#284).
+    fn pinned_snapshots(conn: &Connection) -> Result<BTreeSet<SnapshotId>, StoreError> {
+        let mut stmt = conn
+            .prepare_cached("SELECT DISTINCT snapshot_id FROM gc_pins")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
+    }
+
+    /// Whether a pin other than the committing tx's own `pins` holds `snapshot_id`.
+    fn foreign_pin_on(
+        conn: &Connection,
+        snapshot_id: &str,
+        pins: CommitPins<'_>,
+    ) -> Result<bool, StoreError> {
+        let mut stmt = conn
+            .prepare_cached("SELECT pin_id FROM gc_pins WHERE snapshot_id = ?1")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![snapshot_id], |r| r.get::<_, String>(0))
+            .map_err(backend)?;
+        for pin in rows {
+            if !pins.owns(&pin.map_err(backend)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether some overlay serves `snapshot_id`.
+    fn overlay_serves(conn: &Connection, snapshot_id: &str) -> Result<bool, StoreError> {
+        conn.prepare_cached("SELECT 1 FROM head_overlays WHERE snapshot_id = ?1")
+            .map_err(backend)?
+            .exists(params![snapshot_id])
+            .map_err(backend)
+    }
+
+    /// Whether overlay `ov` holds more than [`OVERLAY_MIN_MATERIALIZE_ROWS`] symbol rows AND more
+    /// than `1 / OVERLAY_MATERIALIZE_DIVISOR` of its base `base`'s (the overlay-size budget).
+    fn overlay_outgrew_base(conn: &Connection, ov: &str, base: &str) -> Result<bool, StoreError> {
+        let mut count = conn
+            .prepare_cached("SELECT COUNT(*) FROM head_symbols WHERE ref_name = ?1")
+            .map_err(backend)?;
+        let rows: i64 = count
+            .query_row(params![ov], |r| r.get(0))
+            .map_err(backend)?;
+        if rows <= OVERLAY_MIN_MATERIALIZE_ROWS {
+            return Ok(false);
+        }
+        let base_rows: i64 = count
+            .query_row(params![base], |r| r.get(0))
+            .map_err(backend)?;
+        Ok(rows.saturating_mul(OVERLAY_MATERIALIZE_DIVISOR) > base_rows)
+    }
+
     /// Hide `id` (mask `kind`) of the base from overlay `ov`.
     fn mask_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -3157,20 +3252,7 @@ impl SqliteStore {
         base: &str,
         snapshot_id: &str,
     ) -> Result<(), StoreError> {
-        let mut count = tx
-            .prepare_cached("SELECT COUNT(*) FROM head_symbols WHERE ref_name = ?1")
-            .map_err(backend)?;
-        let rows: i64 = count
-            .query_row(params![ov], |r| r.get(0))
-            .map_err(backend)?;
-        if rows <= OVERLAY_MIN_MATERIALIZE_ROWS {
-            return Ok(());
-        }
-        let base_rows: i64 = count
-            .query_row(params![base], |r| r.get(0))
-            .map_err(backend)?;
-        drop(count);
-        if rows.saturating_mul(OVERLAY_MATERIALIZE_DIVISOR) <= base_rows {
+        if !Self::overlay_outgrew_base(tx, ov, base)? {
             return Ok(());
         }
         Self::drop_head_index_in_tx(tx, ov)?;
@@ -3463,22 +3545,46 @@ impl ObjectStore for SqliteStore {
     fn narrow_pin(&mut self, pin_id: &str, keep_snapshot: SnapshotId) -> Result<(), StoreError> {
         let mut conn = self.conn();
         // One transaction: on any error it rolls back and the previous (superset) pins survive.
-        let tx = conn.transaction().map_err(backend)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
         tx.execute(
             "INSERT OR IGNORE INTO gc_pins(pin_id, snapshot_id) VALUES (?1, ?2)",
             params![pin_id, keep_snapshot],
         )
         .map_err(backend)?;
-        tx.execute(
-            "DELETE FROM gc_pins WHERE pin_id = ?1 AND snapshot_id != ?2",
-            params![pin_id, keep_snapshot],
-        )
-        .map_err(backend)?;
+        let released = tx
+            .execute(
+                "DELETE FROM gc_pins WHERE pin_id = ?1 AND snapshot_id != ?2",
+                params![pin_id, keep_snapshot],
+            )
+            .map_err(backend)?;
+        // A released pin may have been the last one keeping a pinned overlay alive (#284).
+        if released > 0 {
+            Self::prune_pinned_indexes_in_tx(&tx)?;
+        }
         tx.commit().map_err(backend)
     }
 
     fn unpin(&mut self, pin_id: &str) {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        // Pin and the overlays only it kept alive go together (#284). Should the prune fail, the
+        // bare pin is still released: a leftover overlay only retains storage (the next prune
+        // reclaims it), never serves a wrong read.
+        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            let pruned = tx
+                .execute("DELETE FROM gc_pins WHERE pin_id = ?1", params![pin_id])
+                .map_err(backend)
+                .and_then(|released| {
+                    if released > 0 {
+                        Self::prune_pinned_indexes_in_tx(&tx)?;
+                    }
+                    tx.commit().map_err(backend)
+                });
+            if pruned.is_ok() {
+                return;
+            }
+        }
         let _ = conn.execute("DELETE FROM gc_pins WHERE pin_id = ?1", params![pin_id]);
     }
 
@@ -5032,6 +5138,7 @@ impl ObjectStore for SqliteStore {
             delta_symbols,
             delta_containers,
             deleted_containers: &BTreeSet::new(),
+            pins: CommitPins::NONE,
         })
     }
 
@@ -5100,6 +5207,7 @@ impl SqliteStore {
             delta_symbols,
             delta_containers,
             deleted_containers,
+            pins,
         } = delta;
 
         // 1. Atomic CAS check on `refs`
@@ -5117,6 +5225,15 @@ impl SqliteStore {
                 expected: Some(expected_parent_commit.to_string()),
                 actual: current,
             });
+        }
+
+        // 1b. The committing tx's own pins go with the landing commit (#284): released inside
+        //     THIS transaction, so a commit that fails from here on rolls back and keeps them.
+        for pin in pins.release {
+            tx.prepare_cached("DELETE FROM gc_pins WHERE pin_id = ?1")
+                .map_err(backend)?
+                .execute(params![pin])
+                .map_err(backend)?;
         }
 
         // 2. Write ONLY the `k` new symbol & container blobs + O(k) delta rows (`SACE.Delta.delta_commit_storage_o_k`)
@@ -5223,14 +5340,16 @@ impl SqliteStore {
         //      stay; overlays over the taken copy move to a remaining one.
         //    - `PRIMARY_REF` does not stay behind: the parent's materialized index advances in
         //      place. Overlays over it adopt the pre-images first, and refs left at the parent
-        //      get an overlay holding exactly those pre-images.
+        //      (or, #284, a pin other than the committing tx's own) get ONE overlay holding
+        //      exactly those pre-images, shared by every pin on the parent.
         //    - `PRIMARY_REF` stays behind (a branch diverges from `main`): unless an overlay
         //      already serves the new snapshot, the branch gets an O(k) overlay over the index.
         //    - The parent is served by an overlay: it moves along (copied first when other refs
-        //      stay behind on it); one that outgrew its base is materialized.
+        //      or foreign pins stay behind on it); one that outgrew its base is materialized.
         //    - The parent has no index (legacy database): materialize the new snapshot.
         let parent_keys = Self::index_keys_at(tx, parent_snapshot_id)?;
         let left_behind = Self::refs_at_snapshot(tx, parent_snapshot_id)?;
+        let parent_pinned = Self::foreign_pin_on(tx, parent_snapshot_id, pins)?;
         if !Self::index_keys_at(tx, new_snapshot_id)?.is_empty() {
             // Shared in O(1).
         } else if let [first, .., last] = parent_keys.as_slice() {
@@ -5257,7 +5376,14 @@ impl SqliteStore {
         } else if let [key] = parent_keys.as_slice()
             && !left_behind.contains(PRIMARY_REF)
         {
-            if let Some(stayer) = left_behind.iter().next() {
+            let stayer = match left_behind.iter().next() {
+                Some(stayer) => Some(stayer.as_str()),
+                None if parent_pinned && !Self::overlay_serves(tx, parent_snapshot_id)? => {
+                    Some(PIN_OVERLAY_KEY)
+                }
+                None => None,
+            };
+            if let Some(stayer) = stayer {
                 let ov = Self::fresh_index_key(tx, stayer)?;
                 Self::register_overlay_in_tx(tx, &ov, key, parent_snapshot_id)?;
             }
@@ -5282,7 +5408,7 @@ impl SqliteStore {
             // An overlay already serves the new snapshot: shared in O(1).
         } else if let Some(HeadIdx { key: base, ov }) = Self::head_idx(tx, parent_snapshot_id)? {
             let target = match ov {
-                Some(ov) if left_behind.is_empty() => ov,
+                Some(ov) if left_behind.is_empty() && !parent_pinned => ov,
                 ov => {
                     let target = Self::fresh_index_key(tx, ref_name)?;
                     Self::register_overlay_in_tx(tx, &target, &base, new_snapshot_id)?;
@@ -5734,6 +5860,7 @@ mod read_pool_tests {
                 delta_symbols: &delta_symbols,
                 delta_containers: &delta_containers,
                 deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
             })
             .unwrap()
     }
@@ -6221,6 +6348,7 @@ mod shared_head_index_tests {
                 delta_symbols: &delta_symbols,
                 delta_containers: &delta_containers,
                 deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
             })
             .unwrap()
     }
@@ -6824,6 +6952,7 @@ mod overlay_head_index_tests {
                 delta_symbols: &delta_symbols,
                 delta_containers: &delta_containers,
                 deleted_containers: &deleted_containers,
+                pins: CommitPins::NONE,
             })
             .unwrap()
     }
@@ -7601,6 +7730,220 @@ mod overlay_head_index_tests {
                 "{table}"
             );
         }
+    }
+
+    // ── Pinned-base overlays (#284, `models/pinned_indexes.qnt`) ──────────────────────────────
+
+    /// [`commit_on`] whose commit releases (`release`) / ignores (`exclude`) the committing tx's
+    /// own pins, returning the store's verdict instead of unwrapping it.
+    fn try_commit_pinned(
+        store: &mut SqliteStore,
+        parent: &str,
+        old: &Snapshot,
+        new: &Snapshot,
+        release: &[String],
+        exclude: &[String],
+    ) -> Result<CommitId, StoreError> {
+        let delta_symbols: BTreeMap<SymbolId, SymbolVersion> = new
+            .symbols
+            .iter()
+            .filter(|(id, sv)| {
+                old.symbols.get(*id).map(|o| &o.version_hash) != Some(&sv.version_hash)
+            })
+            .map(|(id, sv)| (id.clone(), sv.clone()))
+            .collect();
+        let delta_containers: BTreeMap<ContainerId, Container> = new
+            .containers
+            .iter()
+            .filter(|(id, c)| {
+                old.containers.get(*id).map(|o| &o.container_hash) != Some(&c.container_hash)
+            })
+            .map(|(id, c)| (id.clone(), c.clone()))
+            .collect();
+        let commit = Commit::new(
+            vec![parent.to_string()],
+            new.snapshot_id.clone(),
+            "main",
+            store.get_commit(parent).map_or(1, |p| p.seq + 1),
+            delta_symbols.keys().cloned().collect(),
+        );
+        store.commit_delta_full(DeltaCommit {
+            ref_name: "main",
+            expected_parent_commit: parent,
+            parent_snapshot_id: &old.snapshot_id,
+            new_snapshot_id: &new.snapshot_id,
+            commit: &commit,
+            delta_symbols: &delta_symbols,
+            delta_containers: &delta_containers,
+            deleted_containers: &BTreeSet::new(),
+            pins: CommitPins { release, exclude },
+        })
+    }
+
+    fn pins_on(store: &SqliteStore, sid: &str) -> Vec<String> {
+        store
+            .conn()
+            .prepare("SELECT pin_id FROM gc_pins WHERE snapshot_id = ?1 ORDER BY pin_id")
+            .unwrap()
+            .query_map(params![sid], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Agent A pins `S0`; agent B advances `main` past it twice. `S0` keeps ONE shared overlay
+    /// (also for a second pin) that answers exactly like a fresh `S0` index, and the overlay goes
+    /// with the last pin (`unpin`, then `narrow_pin`).
+    #[test]
+    fn pinned_base_keeps_one_shared_overlay_until_its_last_pin_goes() {
+        let mut m = model(96, 8);
+        let m0 = m.clone();
+        let s0 = m.snapshot();
+        let o0 = oracle(&s0, &m0);
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let c0 = store.ensure_root(s0.clone(), "main").unwrap();
+        store.pin_snapshot("tx:a", s0.snapshot_id.clone()).unwrap();
+        store.pin_snapshot("tx:b", s0.snapshot_id.clone()).unwrap();
+
+        m.edit("sym_00005", "b1");
+        m.kill("sym_00011");
+        m.rename_ctr(&ctr_id(2), "src/moved.rs");
+        let s1 = m.snapshot();
+        let m1 = m.clone();
+        let c1 = commit_on(&mut store, "main", &c0, &s0, &s1);
+        assert_eq!(
+            overlays_at(&store, &s0.snapshot_id).len(),
+            1,
+            "one shared overlay"
+        );
+        assert!(store.has_head_index(&s0.snapshot_id).unwrap());
+        assert_eq!(reads(&store, &s0.snapshot_id, &m0), o0);
+        assert_eq!(reads(&store, &s1.snapshot_id, &m1), oracle(&s1, &m1));
+
+        m.edit("sym_00042", "b2");
+        m.create("new_0", &ctr_id(1), "b2");
+        let s2 = m.snapshot();
+        commit_on(&mut store, "main", &c1, &s1, &s2);
+        assert_eq!(overlays_at(&store, &s0.snapshot_id).len(), 1);
+        assert!(
+            overlays_at(&store, &s1.snapshot_id).is_empty(),
+            "S1 is unpinned"
+        );
+        assert_eq!(reads(&store, &s0.snapshot_id, &m0), o0);
+        assert_eq!(reads(&store, &s2.snapshot_id, &m), oracle(&s2, &m));
+        assert_bookkeeping(&store, "pinned");
+
+        store.unpin("tx:a");
+        assert_eq!(
+            overlays_at(&store, &s0.snapshot_id).len(),
+            1,
+            "tx:b still pins S0"
+        );
+        store.narrow_pin("tx:b", s2.snapshot_id.clone()).unwrap();
+        assert!(
+            overlays_at(&store, &s0.snapshot_id).is_empty(),
+            "last pin gone"
+        );
+        assert_eq!(store.stats().head_overlays, 0);
+        assert_eq!(reads(&store, &s0.snapshot_id, &m0), o0, "exact fallback");
+        assert_bookkeeping(&store, "unpinned");
+    }
+
+    /// A tx committing with its own pin released atomically leaves no overlay behind, however
+    /// many sequential commits land on `main`; an excluded (lease) pin is ignored, not released.
+    #[test]
+    fn sequential_single_agent_commits_create_no_throwaway_overlays() {
+        let mut m = model(64, 8);
+        let mut prev = m.snapshot();
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let mut head = store.ensure_root(prev.clone(), "main").unwrap();
+        for i in 0..6 {
+            let own = [format!("tx:local:{i}")];
+            let lease = [format!("tx_lease_{i}")];
+            store
+                .pin_snapshot(&own[0], prev.snapshot_id.clone())
+                .unwrap();
+            store
+                .pin_snapshot(&lease[0], prev.snapshot_id.clone())
+                .unwrap();
+            m.edit(&format!("sym_{:05}", i * 3), &format!("s{i}"));
+            let next = m.snapshot();
+            head = try_commit_pinned(&mut store, &head, &prev, &next, &own, &lease).unwrap();
+            assert_eq!(
+                store.stats().head_overlays,
+                0,
+                "commit {i}: no throwaway overlay"
+            );
+            assert_eq!(pins_on(&store, &prev.snapshot_id), [lease[0].clone()]);
+            store.unpin(&lease[0]);
+            assert_eq!(store.stats().active_pins, 0);
+            prev = next;
+        }
+        assert_eq!(reads(&store, &prev.snapshot_id, &m), oracle(&prev, &m));
+    }
+
+    /// A lost CAS rolls the whole commit back, including the release of the tx's own pin: the
+    /// pin and the shared overlay of its base both survive, still reading exactly.
+    #[test]
+    fn failed_commit_keeps_the_committing_txs_pin_and_pinned_overlay() {
+        let mut m = model(64, 8);
+        let m0 = m.clone();
+        let s0 = m.snapshot();
+        let o0 = oracle(&s0, &m0);
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let c0 = store.ensure_root(s0.clone(), "main").unwrap();
+        let own = ["tx:a".to_string()];
+        store.pin_snapshot(&own[0], s0.snapshot_id.clone()).unwrap();
+        m.edit("sym_00005", "b");
+        let s1 = m.snapshot();
+        commit_on(&mut store, "main", &c0, &s0, &s1);
+        assert_eq!(overlays_at(&store, &s0.snapshot_id).len(), 1);
+
+        // Agent A's commit still expects `c0`: refused, nothing written, its pin intact.
+        let mut a = m.clone();
+        a.edit("sym_00042", "a");
+        let sa = a.snapshot();
+        let err = try_commit_pinned(&mut store, &c0, &s0, &sa, &own, &[]).unwrap_err();
+        assert!(matches!(err, StoreError::CasFailed { .. }), "{err:?}");
+        assert_eq!(pins_on(&store, &s0.snapshot_id), own);
+        assert_eq!(overlays_at(&store, &s0.snapshot_id).len(), 1);
+        assert_eq!(reads(&store, &s0.snapshot_id, &m0), o0);
+        assert!(!store.has_snapshot(&sa.snapshot_id));
+        assert_eq!(store.gc_sweep(), 0, "S0 is still pinned");
+        assert_eq!(reads(&store, &s0.snapshot_id, &m0), o0);
+    }
+
+    /// A pin-only overlay that outgrew the overlay budget is dropped (reads fall back exactly)
+    /// rather than ever costing a full materialized copy.
+    #[test]
+    fn oversized_pin_only_overlay_is_dropped_not_materialized() {
+        let n = usize::try_from(OVERLAY_MIN_MATERIALIZE_ROWS).unwrap() + 64;
+        let mut m = model(n, 64);
+        let s0 = m.snapshot();
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let c0 = store.ensure_root(s0.clone(), "main").unwrap();
+        store.pin_snapshot("tx:a", s0.snapshot_id.clone()).unwrap();
+        for i in 0..n {
+            m.edit(&format!("sym_{i:05}"), "all");
+        }
+        let s1 = m.snapshot();
+        commit_on(&mut store, "main", &c0, &s0, &s1);
+        assert!(
+            overlays_at(&store, &s0.snapshot_id).is_empty(),
+            "over budget"
+        );
+        assert_eq!(
+            materialized_at(&store, &s0.snapshot_id),
+            Vec::<String>::new()
+        );
+        assert_eq!(store.stats().head_indexes, 1, "only main's index");
+        assert!(!store.has_head_index(&s0.snapshot_id).unwrap());
+        assert_eq!(
+            store
+                .get_symbol_in_snapshot(&s0.snapshot_id, "sym_00007")
+                .unwrap(),
+            s0.symbols.get("sym_00007").cloned()
+        );
     }
 }
 
