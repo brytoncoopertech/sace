@@ -96,6 +96,9 @@ pub struct McpServer {
     /// Soft tx-size advisory threshold (`--tx-warn-threshold`, `0` = off): staging calls on a tx
     /// holding at least this many staged items attach a non-blocking `result.warnings` advisory.
     tx_warn_threshold: usize,
+    /// The repository policy last loaded into `commit_engine` for a policy-checked tool call,
+    /// so a multi-step tool (`write_file`, #279) can pre-flight its whole write set against it.
+    repo_policy: sace_model::RepoPolicy,
     /// Opt-in sweep of orphaned scratch / Cargo target dirs on `gc_sweep` (#231): instance
     /// state ([`Self::with_scratch_gc`]), `None` for embedded and test servers.
     scratch_gc: Option<scratch_gc::ScratchGcConfig>,
@@ -238,6 +241,7 @@ impl McpServer {
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
             deps: SharedDepCache::new(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            repo_policy: sace_model::RepoPolicy::default(),
             scratch_gc: None,
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
@@ -1617,7 +1621,10 @@ impl McpServer {
         {
             match Self::load_repo_policy_with_root(store, &tx.target_ref, self.repo_root.as_deref())
             {
-                Ok(policy) => self.commit_engine.set_policy(policy),
+                Ok(policy) => {
+                    self.repo_policy.clone_from(&policy);
+                    self.commit_engine.set_policy(policy);
+                }
                 Err(error) => {
                     return ToolResponse {
                         ok: false,

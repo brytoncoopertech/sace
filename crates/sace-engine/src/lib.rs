@@ -15,10 +15,10 @@
 //!   `std::thread::spawn`).
 
 pub use adapter::{
-    Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
-    ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter, MovePlan, ParsedSymbol,
-    RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
-    SymbolRewrite, SyntaxError, count_markers, visibility_is_one_of,
+    Clock, CompatClass, ContainerMoveRequest, ContainerRename, DeferValidation,
+    DynamicStringWarning, ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter,
+    MovePlan, ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy,
+    SymbolAnalysis, SymbolRewrite, SyntaxError, count_markers, visibility_is_one_of,
 };
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,

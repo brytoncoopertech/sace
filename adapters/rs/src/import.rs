@@ -291,6 +291,37 @@ fn impl_children(parent: &mut SymbolVersion, taken: &mut BTreeSet<String>) -> Ve
 
 /// [`build_snapshot`] with the import root, whose `Cargo.toml`s name the library crates that
 /// integration tests, examples, benches and binaries refer to (see `CrateIndex::build_in`).
+/// `parse_in_memory`: exactly the snapshot [`import_files`] yields for a checkout holding ONLY
+/// `rel` with `src` (the scratch root `write_file` would otherwise materialize), without touching
+/// the filesystem. Such a checkout has no `Cargo.toml` workspace and no git, so refs resolve
+/// within the file ([`build_snapshot_in`] with no root) and the non-git walk filters apply: a
+/// non-`.rs` path, or one under a dot-dir, a `SACE_EXCLUDE` dir or a default skip dir, imports
+/// nothing (a lone scratch `target/` is not Cargo build output, so it is still imported).
+pub fn parse_in_memory(rel: &str, src: &str) -> Snapshot {
+    let rel = rel.trim_start_matches("./").replace('\\', "/");
+    let user = user_excluded_dirs();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let walked = parts.split_last().is_some_and(|(file, dirs)| {
+        file.ends_with(".rs")
+            && !dirs.iter().any(|d| {
+                d.is_empty()
+                    || d.starts_with('.')
+                    || user.contains(*d)
+                    || (*d != "target" && DEFAULT_SKIP_DIRS.contains(d))
+            })
+    });
+    if !walked {
+        let mut empty = Snapshot {
+            snapshot_id: String::new(),
+            symbols: BTreeMap::new(),
+            containers: BTreeMap::new(),
+        };
+        empty.compute_id();
+        return empty;
+    }
+    build_snapshot_in(&[(rel, src.to_string())], None)
+}
+
 pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Snapshot {
     let mut symbols = BTreeMap::new();
     let mut containers = BTreeMap::new();
@@ -433,6 +464,27 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
+    }
+
+    /// #279: the in-memory parse is byte-identical to `import_files` over a scratch checkout
+    /// holding only that file, and applies the same walk filters.
+    #[test]
+    fn parse_in_memory_matches_a_single_file_scratch_import() {
+        let src = "use std::fmt;\n\npub struct Money(i64);\n\nimpl fmt::Display for Money {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        write!(f, \"{}\", self.0)\n    }\n}\n\npub fn total(a: Money) -> Money {\n    a\n}\n";
+        for rel in ["src/lib.rs", "src/target/mod.rs", "crates/x/src/money.rs"] {
+            let root = scratch(&format!("in-memory-{}", rel.replace('/', "_")));
+            write(&root, rel, src);
+            let disk = import_files(&root, &[rel.to_string()]).unwrap();
+            let _ = fs::remove_dir_all(&root);
+            let memory = parse_in_memory(rel, src);
+            assert_eq!(memory, disk, "{rel}");
+            assert_eq!(memory.containers.len(), 1, "{rel}");
+        }
+        for rel in ["src/lib.txt", ".hidden/lib.rs", "node_modules/x/lib.rs"] {
+            let memory = parse_in_memory(rel, src);
+            assert!(memory.containers.is_empty(), "{rel}");
+            assert!(memory.symbols.is_empty(), "{rel}");
+        }
     }
 
     #[test]

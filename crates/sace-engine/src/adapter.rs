@@ -400,6 +400,197 @@ pub trait LanguageAdapter: Send + Sync {
     }
 }
 
+/// `inner` with [`LanguageAdapter::validate_scoped`] deferred: every other method delegates to
+/// `inner` unchanged (analysis, contracts, `module_requests`, derived writes, ...), so staging
+/// through it still re-analyses every write and admits it through the full repository policy,
+/// but never runs the (possibly compiler-backed) per-step advisory check.
+///
+/// For multi-step staging whose per-step diagnostics are discarded because the caller validates
+/// the finished tx ONCE with the real adapter (e.g. `CommitEngine::validate_staged`). Never pass
+/// it to `commit`: Phase 1 would admit an unchecked tx.
+#[derive(Clone, Copy)]
+pub struct DeferValidation<'a>(pub &'a dyn LanguageAdapter);
+
+impl std::fmt::Debug for DeferValidation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeferValidation")
+            .field(&self.0.language())
+            .finish()
+    }
+}
+
+impl LanguageAdapter for DeferValidation<'_> {
+    fn language(&self) -> &str {
+        self.0.language()
+    }
+
+    fn soundness_mode(&self) -> SoundnessMode {
+        self.0.soundness_mode()
+    }
+
+    fn compute_derived_writes(
+        &self,
+        snapshot: &Snapshot,
+        writes: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> BTreeMap<SymbolId, SymbolVersion> {
+        self.0.compute_derived_writes(snapshot, writes)
+    }
+
+    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+        self.0.classify_compat(old, new)
+    }
+
+    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+        self.0.impacted(snapshot, target)
+    }
+
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.0.validation_auxiliary_files()
+    }
+
+    fn known_validation_auxiliary_files(&self) -> Vec<String> {
+        self.0.known_validation_auxiliary_files()
+    }
+
+    fn validation_referenced_paths(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        self.0.validation_referenced_paths(snapshot, to_check)
+    }
+
+    /// Deferred: always admits (the caller validates the finished tx with the real adapter).
+    fn validate_scoped(
+        &self,
+        _overlay_snapshot: &Snapshot,
+        _to_check: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        Ok(())
+    }
+
+    fn project_container(
+        &self,
+        snapshot: &Snapshot,
+        container_id: &ContainerId,
+    ) -> Result<ProjectedContainer, String> {
+        self.0.project_container(snapshot, container_id)
+    }
+
+    fn splice_policy(&self, language: &str) -> SplicePolicy {
+        self.0.splice_policy(language)
+    }
+
+    fn analyze_symbol(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+        self.0.analyze_symbol(overlay_snapshot, symbol)
+    }
+
+    fn analyze_symbol_with_doc(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<SymbolAnalysis, String> {
+        self.0.analyze_symbol_with_doc(overlay_snapshot, symbol)
+    }
+
+    fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
+        self.0.parse_symbol(body)
+    }
+
+    fn parse_symbol_in_language(&self, language: &str, body: &str) -> Result<ParsedSymbol, String> {
+        self.0.parse_symbol_in_language(language, body)
+    }
+
+    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        self.0.import_repo(repo_root)
+    }
+
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        self.0.language_for_path(path)
+    }
+
+    fn finalize_contract(&self, symbol: &SymbolVersion, contract: &Contract) -> Contract {
+        self.0.finalize_contract(symbol, contract)
+    }
+
+    fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
+        self.0.analysis_seed_patterns(symbol)
+    }
+
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        self.0.module_requests(symbol)
+    }
+
+    fn link_partial_import(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+    ) -> Result<(), String> {
+        self.0.link_partial_import(context, partial)
+    }
+
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        self.0.link_partial_import_at(context, partial, repo_root)
+    }
+
+    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+        self.0.import_files(repo_root, rel_paths)
+    }
+
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[ContainerMoveRequest],
+    ) -> Result<MovePlan, String> {
+        self.0.plan_move_containers(snapshot, moves)
+    }
+
+    fn rename_symbol_body(
+        &self,
+        language: &str,
+        body: &str,
+        old_name: &str,
+        new_name: &str,
+        is_definition: bool,
+    ) -> Result<(String, usize), String> {
+        self.0
+            .rename_symbol_body(language, body, old_name, new_name, is_definition)
+    }
+
+    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
+        self.0.parse_in_memory(path, content)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        self.0.is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        self.0.is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        self.0.skipped_test_markers(symbol)
+    }
+
+    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+        self.0.has_skipped_test(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        self.0.test_probe_markers()
+    }
+}
+
 /// Why [`LanguageAdapter::parse_in_memory`] produced no snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InMemoryParseError {
@@ -868,6 +1059,83 @@ pub(crate) mod test_support {
         assert!(adapter.has_skipped_test(&symbol));
         symbol.body = "plain".into();
         assert!(!adapter.has_skipped_test(&symbol));
+    }
+
+    /// `DeferValidation` admits every scoped check, even one its inner adapter would reject, and
+    /// otherwise answers exactly as the inner adapter (#279).
+    #[test]
+    fn defer_validation_skips_only_the_scoped_check() {
+        struct Rejecting(VocabAdapter);
+        impl LanguageAdapter for Rejecting {
+            fn language(&self) -> &str {
+                self.0.language()
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                self.0.soundness_mode()
+            }
+            fn compute_derived_writes(
+                &self,
+                snapshot: &Snapshot,
+                writes: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                self.0.compute_derived_writes(snapshot, writes)
+            }
+            fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+                self.0.classify_compat(old, new)
+            }
+            fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+                self.0.impacted(snapshot, target)
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Err(vec![Diagnostic {
+                    symbol_id: "s".into(),
+                    line: 1,
+                    message: "rejected".into(),
+                    suggestion: None,
+                }])
+            }
+            fn project_container(
+                &self,
+                snapshot: &Snapshot,
+                container_id: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                self.0.project_container(snapshot, container_id)
+            }
+            fn is_public(&self, symbol: &SymbolVersion) -> bool {
+                self.0.is_public(symbol)
+            }
+            fn is_test(&self, symbol: &SymbolVersion) -> bool {
+                self.0.is_test(symbol)
+            }
+            fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+                self.0.skipped_test_markers(symbol)
+            }
+            fn test_probe_markers(&self) -> Vec<String> {
+                self.0.test_probe_markers()
+            }
+        }
+        let inner = Rejecting(VocabAdapter::default());
+        let deferred = super::DeferValidation(&inner);
+        let snapshot = Snapshot::default();
+        let check = BTreeSet::from(["s".to_string()]);
+        assert!(inner.validate_scoped(&snapshot, &check).is_err());
+        assert_eq!(deferred.validate_scoped(&snapshot, &check), Ok(()));
+        assert_eq!(deferred.language(), "toy");
+        assert_eq!(deferred.soundness_mode(), SoundnessMode::DynamicPartial);
+        assert_eq!(deferred.test_probe_markers(), vec!["@@check".to_string()]);
+        let test = symbol("visible", "@@check @@skip");
+        assert!(deferred.is_public(&test));
+        assert!(deferred.is_test(&test));
+        assert!(deferred.has_skipped_test(&test));
+        assert!(
+            deferred
+                .project_container(&snapshot, &"c".to_string())
+                .is_err()
+        );
     }
 
     /// The defaults encode no language: nothing is public, a test, or skipped, and nothing

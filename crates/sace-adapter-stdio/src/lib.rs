@@ -19,8 +19,8 @@
 pub mod conventions;
 
 use sace_engine::{
-    CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
-    SymbolAnalysis,
+    CompatClass, ContainerMoveRequest, InMemoryParseError, LanguageAdapter, MovePlan, ParsedSymbol,
+    SoundnessMode, SymbolAnalysis,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -191,9 +191,24 @@ fn retry_safe(method: &str) -> bool {
             | "rename_symbol_body"
             | "import_repo"
             | "import_files"
+            | "parse_in_memory"
             | "validation_auxiliary_files"
             | "validation_referenced_paths"
     )
+}
+
+/// Whether an `ok: false` reply says the sidecar has no such method (every bundled sidecar
+/// answers `unknown method: <name>`; JSON-RPC style servers say `method not found` / `-32601`).
+fn is_unknown_method(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "unknown method",
+        "unsupported method",
+        "method not found",
+        "-32601",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
 }
 
 /// The command line a slot respawns from (identical for every generation).
@@ -378,6 +393,9 @@ pub struct StdioAdapter {
     /// Set once the sidecar answers `validation_referenced_paths` with `ok: false` (a sidecar
     /// without the method): it is never asked again.
     referenced_paths_unsupported: std::sync::atomic::AtomicBool,
+    /// Set once the sidecar answers `parse_in_memory` as an unknown method (an older or other
+    /// sidecar): it is never asked again and callers take the scratch-root `import_files` path.
+    in_memory_parse_unsupported: std::sync::atomic::AtomicBool,
     config: SpawnConfig,
     state: Mutex<Supervised>,
     /// Lock-free mirror of `Supervised::generation` (readable while a call is in flight).
@@ -460,6 +478,7 @@ impl StdioAdapter {
             auxiliary_files: std::sync::Arc::default(),
             declared_auxiliary_files: Vec::new(),
             referenced_paths_unsupported: std::sync::atomic::AtomicBool::new(false),
+            in_memory_parse_unsupported: std::sync::atomic::AtomicBool::new(false),
             config,
             state: Mutex::new(Supervised {
                 pipe: None,
@@ -1255,10 +1274,38 @@ impl LanguageAdapter for StdioAdapter {
         serde_json::from_value(val).map_err(|e| format!("failed to decode imported files: {e}"))
     }
 
-    // `parse_in_memory` keeps the `RequiresDisk` default: the sidecar protocol's importers
-    // (`import_files`) read the checkout from disk (workspace manifests, module roots, include
-    // targets), so a sidecar has no single-file in-memory parse; callers fall back to a
-    // scratch-root `import_files`, which is exactly what a sidecar parse would need anyway.
+    /// The optional `parse_in_memory` method (`{ "path", "content" }` -> the partial snapshot
+    /// `import_files` yields for a checkout holding only that file), so `write_file` never
+    /// materializes a scratch checkout for a sidecar that parses in memory (`adapters/rs`, #279).
+    ///
+    /// A sidecar without the method (it answers `unknown method` / `method not found` /
+    /// JSON-RPC `-32601`) is remembered and never asked again. Every miss, including a crash or
+    /// an undecodable reply, is [`InMemoryParseError::RequiresDisk`]: the in-memory parse is only
+    /// a fast path, and the scratch-root `import_files` stays authoritative (it reports the
+    /// importer's own error), so no sidecar can make a write fail that the disk import accepts.
+    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
+        if self.in_memory_parse_unsupported.load(Ordering::Acquire) {
+            return Err(InMemoryParseError::RequiresDisk);
+        }
+        let params = json!({ "path": path, "content": content });
+        let failure = match self.supervised_call("parse_in_memory", &params, None) {
+            Ok(val) => match serde_json::from_value(val) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(e) => format!("undecodable snapshot: {e}"),
+            },
+            Err(CallError::Adapter(message)) if is_unknown_method(&message) => {
+                self.in_memory_parse_unsupported
+                    .store(true, Ordering::Release);
+                return Err(InMemoryParseError::RequiresDisk);
+            }
+            Err(e) => e.into_message(),
+        };
+        eprintln!(
+            "sace-adapter-stdio: `{}` parse_in_memory of `{path}` fell back to a scratch-root import: {failure}",
+            self.language
+        );
+        Err(InMemoryParseError::RequiresDisk)
+    }
 
     fn is_public(&self, symbol: &SymbolVersion) -> bool {
         self.conventions_for(symbol).is_public(symbol)
@@ -1327,9 +1374,12 @@ struct SnapshotParams<'a> {
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use super::{Duration, LanguageAdapter, SoundnessMode, StdioAdapter, StdioHealthState};
+    use super::{
+        Duration, InMemoryParseError, LanguageAdapter, SoundnessMode, StdioAdapter,
+        StdioHealthState,
+    };
     use sace_model::{Container, Contract, Snapshot, SymbolVersion};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::collections::BTreeSet;
 
     /// One single-symbol file `ctr_{i}` / `sym_{i}` (never drifted: `sym_ver = 0`).
@@ -1428,6 +1478,88 @@ mod tests {
             adapter.child_pid(),
             Some(pid),
             "`ok: false` keeps the worker"
+        );
+    }
+
+    /// A sidecar that logs every request line to a fresh log file and answers each with `reply`.
+    fn logging_sidecar(tag: &str, reply: &str) -> (StdioAdapter, std::path::PathBuf) {
+        let log = std::env::temp_dir().join(format!(
+            "sace-stdio-parse-in-memory-{tag}-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let script = format!(
+            r#"while IFS= read -r line; do printf '%s\n' "$line" >> '{}'; printf '%s\n' '{reply}'; done"#,
+            log.display()
+        );
+        (sidecar(&script), log)
+    }
+
+    fn logged_requests(log: &std::path::Path) -> Vec<Value> {
+        let lines = std::fs::read_to_string(log).unwrap_or_default();
+        let _ = std::fs::remove_file(log);
+        lines
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON request line"))
+            .collect()
+    }
+
+    #[test]
+    fn parse_in_memory_is_answered_by_the_sidecar() {
+        let snapshot = Snapshot {
+            snapshot_id: "snap_in_memory".into(),
+            ..Snapshot::default()
+        };
+        let reply = json!({ "id": 1, "ok": true, "result": snapshot }).to_string();
+        let (adapter, log) = logging_sidecar("ok", &reply);
+        assert_eq!(
+            adapter.parse_in_memory("src/lib.rs", "pub fn a() {}\n"),
+            Ok(snapshot)
+        );
+        let requests = logged_requests(&log);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["method"], json!("parse_in_memory"));
+        assert_eq!(
+            requests[0]["params"],
+            json!({ "path": "src/lib.rs", "content": "pub fn a() {}\n" })
+        );
+    }
+
+    #[test]
+    fn a_sidecar_without_parse_in_memory_requires_disk_and_is_asked_only_once() {
+        for (tag, error) in [
+            ("unknown", "unknown method: parse_in_memory"),
+            ("jsonrpc", "-32601 Method not found"),
+        ] {
+            let reply = json!({ "id": 1, "ok": false, "error": error }).to_string();
+            let (adapter, log) = logging_sidecar(tag, &reply);
+            let pid = adapter.child_pid();
+            for _ in 0..3 {
+                assert_eq!(
+                    adapter.parse_in_memory("src/lib.rs", "pub fn a() {}\n"),
+                    Err(InMemoryParseError::RequiresDisk),
+                    "{error}"
+                );
+            }
+            assert_eq!(logged_requests(&log).len(), 1, "{error}: cached");
+            assert_eq!(adapter.child_pid(), pid, "`ok: false` keeps the worker");
+        }
+    }
+
+    #[test]
+    fn a_failed_in_memory_parse_falls_back_to_disk_without_caching() {
+        let reply = json!({ "id": 1, "ok": false, "error": "parse exploded" }).to_string();
+        let (adapter, log) = logging_sidecar("failed", &reply);
+        for _ in 0..2 {
+            assert_eq!(
+                adapter.parse_in_memory("src/lib.rs", "pub fn a() {}\n"),
+                Err(InMemoryParseError::RequiresDisk)
+            );
+        }
+        assert_eq!(
+            logged_requests(&log).len(),
+            2,
+            "a real failure is not mistaken for a missing method"
         );
     }
 

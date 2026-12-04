@@ -236,6 +236,13 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
             state.note_root(&root);
             Ok(serde_json::to_value(snap).unwrap())
         }
+        // #279: one file parsed in memory (no scratch checkout, no workspace scan); the result
+        // is what `import_files` yields for a checkout holding only that file.
+        "parse_in_memory" => {
+            let snap =
+                import::parse_in_memory(&str_param(params, "path"), &str_param(params, "content"));
+            Ok(serde_json::to_value(snap).unwrap())
+        }
         "project_container" => {
             let snap: Snapshot = decode(params, "snapshot")?;
             let proj = project::project_container(&snap, &str_param(params, "container_id"))?;

@@ -20,6 +20,9 @@ oxc_semantic = "=0.152.0"
 oxc_span = "=0.152.0"
 oxc_resolver = "=11.24.3"
 
+[dev-dependencies]
+sace-mcp.workspace = true
+
 [lints]
 workspace = true
 

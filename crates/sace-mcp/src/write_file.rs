@@ -4,7 +4,10 @@
 //! ONLY the symbols whose content or order changed, so untouched symbols keep symbol-level MVCC.
 
 use crate::{McpServer, str_param, test_runner};
-use sace_engine::{CommitError, InMemoryParseError, LanguageAdapter, ObjectStore, TxHandle};
+use sace_engine::{
+    CommitEngine, CommitError, DeferValidation, InMemoryParseError, LanguageAdapter, ObjectStore,
+    TxHandle,
+};
 use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,7 +328,10 @@ impl McpServer {
             .map_err(|error| error.to_string())?;
         let staged = self
             .plan_write_file(store, tx_id, current.as_ref(), imported, &symbols)
-            .and_then(|plan| self.stage_write_file(store, adapter, tx_id, plan));
+            .and_then(|plan| {
+                self.preflight_policy(store, adapter, tx_id, &plan)?;
+                self.stage_write_file(store, adapter, tx_id, plan)
+            });
         let failure = match staged {
             Ok(report) => return Ok(report),
             Err(failure) => failure,
@@ -451,7 +457,69 @@ impl McpServer {
         Ok(plan)
     }
 
-    /// Stage a [`Plan`]: container (or its imports), then deletes, rewrites and creates.
+    /// Fail fast (#279): check the repository policy against the WHOLE planned write set before
+    /// any staging step (each of which loads a closure slice, re-analyses and re-checks policy).
+    ///
+    /// The probe is the open tx plus every planned record exactly as it will be staged (paths,
+    /// kinds, bodies, container import lines, and so the adapter's `module_requests`) except
+    /// `refs`, which staging re-extracts and the probe therefore leaves EMPTY. No rule denies
+    /// because a reference is missing, so a denial here is one staging would reach too; a
+    /// violation only a re-extracted reference reveals still fails closed when it is staged. A
+    /// non-policy error is left to staging, which reports it with its usual code.
+    fn preflight_policy(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: u64,
+        plan: &Plan,
+    ) -> Result<(), Failure> {
+        let tx = self
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or(CommitError::TxNotFound(tx_id))?;
+        let mut probe = tx.clone();
+        if let Some(container) = &plan.create_container {
+            probe
+                .container_writes
+                .insert(container.container_id.clone(), container.clone());
+        }
+        if let Some(imports) = &plan.imports
+            && let Some(mut container) = existing_container(store, tx, &plan.path)
+                .map_err(|error| Failure::Refused("stage_failed", error))?
+        {
+            container.external_imports.clone_from(imports);
+            probe
+                .container_writes
+                .insert(container.container_id.clone(), container);
+        }
+        let records = plan
+            .deletes
+            .iter()
+            .chain(plan.rewrites.iter().map(|rewrite| &rewrite.next))
+            .chain(&plan.creates);
+        for record in records {
+            let mut record = record.clone();
+            record.refs.clear();
+            probe.writes.insert(record.symbol_id.clone(), record);
+        }
+        probe.order_touched.insert(plan.container_id.clone());
+        match CommitEngine::check_commit_policy_with_adapter(
+            store,
+            &probe,
+            &tx.base_snapshot_id,
+            &BTreeMap::new(),
+            &self.repo_policy,
+            self.commit_engine.caller_policy_scope(),
+            self.commit_engine.test_classifier(),
+            Some(adapter),
+        ) {
+            Err(denied @ CommitError::PolicyDenied(_)) => Err(Failure::Commit(denied)),
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Stage a [`Plan`] (container or its imports, deletes, rewrites, creates) without per-step
+    /// checker runs, then validate the staged file once.
     fn stage_write_file(
         &mut self,
         store: &dyn ObjectStore,
@@ -486,6 +554,11 @@ impl McpServer {
         let cid = plan.container_id.clone();
         let touched = BTreeSet::from([cid.clone()]);
 
+        // Every step stages through `DeferValidation`: it is re-analysed and admitted by the full
+        // repository policy exactly as before, but the per-step advisory check (a compiler run per
+        // rank-shifted symbol) is skipped; `validate_staged` checks the finished file once below
+        // (#279). So a policy denial fails the call before ANY checker run.
+        let staging = DeferValidation(adapter);
         if let Some(container) = plan.create_container {
             self.commit_engine
                 .stage_create_container(store, tx_id, container)?;
@@ -493,7 +566,7 @@ impl McpServer {
         if let Some(imports) = plan.imports {
             self.commit_engine.stage_update_container_imports(
                 store,
-                adapter,
+                &staging,
                 tx_id,
                 cid.clone(),
                 imports,
@@ -501,8 +574,10 @@ impl McpServer {
         }
         for tombstone in plan.deletes {
             self.commit_engine
-                .stage_write(store, adapter, tx_id, tombstone, touched.clone())?;
+                .stage_write(store, &staging, tx_id, tombstone, touched.clone())?;
         }
+        // Rewrites (re-ranks included) precede creates: a create is analysed against its
+        // module projected at the file's final order, and a rewrite can free a scope key.
         for rewrite in plan.rewrites {
             let order = if rewrite.rank {
                 touched.clone()
@@ -510,11 +585,11 @@ impl McpServer {
                 BTreeSet::new()
             };
             self.commit_engine
-                .stage_write(store, adapter, tx_id, rewrite.next, order)?;
+                .stage_write(store, &staging, tx_id, rewrite.next, order)?;
         }
         for fresh in plan.creates {
             self.commit_engine
-                .stage_create_symbol(store, adapter, tx_id, fresh, None)?;
+                .stage_create_symbol(store, &staging, tx_id, fresh, None)?;
         }
         let diagnostics = self.commit_engine.validate_staged(store, adapter, tx_id)?;
         Ok(json!({

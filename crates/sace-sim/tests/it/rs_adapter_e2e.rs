@@ -3483,3 +3483,33 @@ fn rust_impl_associated_call_rename_preserves_method_identity() {
     ));
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+/// #279: the Rust sidecar answers `parse_in_memory` itself (so `write_file` never materializes a
+/// scratch checkout for it), with exactly the snapshot `import_files` yields for a checkout
+/// holding only that file; a path the walk skips imports nothing, as on disk.
+#[test]
+fn rust_parse_in_memory_matches_a_single_file_scratch_import() {
+    let scratch = unique_tmp("parse_in_memory_scratch");
+    let adapter = spawn_rs_adapter(&scratch);
+    for (rel, src) in [
+        ("src/money.rs", MONEY_RS),
+        ("src/tax.rs", TAX_RS),
+        ("src/lib.rs", LIB_RS),
+    ] {
+        let memory = adapter
+            .parse_in_memory(rel, src)
+            .unwrap_or_else(|e| panic!("{rel}: the Rust sidecar parses in memory: {e}"));
+        let checkout = unique_tmp("parse_in_memory_checkout");
+        write_file(&checkout, rel, src);
+        let disk = adapter
+            .import_files(checkout.to_str().unwrap(), &[rel.to_string()])
+            .unwrap();
+        let _ = fs::remove_dir_all(&checkout);
+        assert_eq!(memory, disk, "{rel}");
+        assert_eq!(memory.containers.len(), 1, "{rel}");
+        assert!(!memory.symbols.is_empty(), "{rel}");
+    }
+    let skipped = adapter.parse_in_memory("notes.txt", MONEY_RS).unwrap();
+    assert!(skipped.containers.is_empty() && skipped.symbols.is_empty());
+    let _ = fs::remove_dir_all(&scratch);
+}

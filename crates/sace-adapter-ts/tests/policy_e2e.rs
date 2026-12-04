@@ -1,6 +1,8 @@
 //! #259: `[[policy.forbid_import]]` rules see TypeScript imports, which this adapter keeps as
 //! symbols rather than container `external_imports`, both when a write is staged and again at
 //! commit; and a denied write is refused before the compiler-backed advisory validation runs.
+//! #279: the same holds for a whole-file `write_file` whose new import shifts every sibling's
+//! `order_rank`, and an allowed `write_file` validates the finished file exactly once.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,13 +13,15 @@
 
 use sace_adapter_ts::TsAdapter;
 use sace_engine::{
-    CommitEngine, CommitError, CompatClass, LanguageAdapter, MemoryStore, ParsedSymbol,
-    SoundnessMode, SymbolAnalysis, TxId,
+    CommitEngine, CommitError, CompatClass, InMemoryParseError, LanguageAdapter, MemoryStore,
+    ParsedSymbol, SoundnessMode, SymbolAnalysis, TxId,
 };
+use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ForbidImportRule, ProjectedContainer,
     RepoPolicy, Snapshot, SymbolId, SymbolVersion,
 };
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,6 +126,18 @@ impl LanguageAdapter for Counted {
 
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.ts.module_requests(symbol)
+    }
+
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        self.ts.language_for_path(path)
+    }
+
+    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+        self.ts.import_files(repo_root, rel_paths)
+    }
+
+    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
+        self.ts.parse_in_memory(path, content)
     }
 }
 
@@ -303,4 +319,145 @@ fn allowed_typescript_imports_still_stage_validate_and_commit() {
         .engine
         .commit(&mut fixture.store, &fixture.adapter, tx)
         .unwrap();
+}
+
+/// `src/encode.ts` (shaped like hono's `src/utils/encode.ts`) with a leading module doc and
+/// several top-level declarations: a new first-line import shifts every `order_rank`.
+const ENCODE: &str = "/**\n * @module\n * Encode utility.\n */\n\nexport function encodeBase64(buf: ArrayBuffer): string {\n  return String(buf.byteLength);\n}\n\nexport function decodeBase64(str: string): number {\n  return str.length;\n}\n\nexport const encodeBase64Url = (buf: ArrayBuffer): string => encodeBase64(buf);\n\nexport const decodeBase64Url = (str: string): number => decodeBase64(str);\n";
+
+/// An `McpServer` over a checkout whose `sace.toml` holds [`policy`]'s `forbid_import` rule.
+struct WriteFileFixture {
+    dir: PathBuf,
+    adapter: Counted,
+    store: MemoryStore,
+    server: McpServer,
+}
+
+impl Drop for WriteFileFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl WriteFileFixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sace-ts-write-file-policy-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("sace.toml"),
+            format!(
+                "[[policy.forbid_import]]\nid = \"{RULE}\"\nfrom = [\"src/**\"]\nto = [\"node:\", \"child_process\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/encode.ts"), ENCODE).unwrap();
+        std::fs::write(
+            dir.join("src/types.ts"),
+            "export interface Shape {\n  side: number;\n}\n",
+        )
+        .unwrap();
+        let adapter = Counted::default();
+        let snapshot = adapter.import_repo(dir.to_str().unwrap()).unwrap();
+        Self {
+            server: McpServer::with_limits(3, 64, 8, 512).with_repo_root(&dir),
+            dir,
+            adapter,
+            store: MemoryStore::init_with_root(snapshot, "main").0,
+        }
+    }
+
+    fn tool(&mut self, tool: &str, params: Value) -> (bool, Value) {
+        let response = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: "agent".into(),
+                tool: tool.into(),
+                params,
+            },
+        );
+        (response.ok, response.result)
+    }
+
+    fn begin(&mut self) -> u64 {
+        let (ok, result) = self.tool("begin_tx", json!({}));
+        assert!(ok, "begin_tx: {result}");
+        result["tx_id"].as_u64().unwrap()
+    }
+
+    /// `write_file` of `src/encode.ts` with `header` prepended to its content.
+    fn write_with_header(&mut self, tx: u64, header: &str) -> (bool, Value) {
+        self.tool(
+            "write_file",
+            json!({
+                "tx_id": tx,
+                "path": "src/encode.ts",
+                "content": format!("{header}\n\n{ENCODE}"),
+                "overwrite": true,
+            }),
+        )
+    }
+
+    fn staged_writes(&self, tx: u64) -> usize {
+        self.server
+            .commit_engine()
+            .active_tx(tx)
+            .unwrap()
+            .writes
+            .len()
+    }
+}
+
+#[test]
+fn write_file_denies_a_forbidden_import_before_any_checker_run() {
+    let mut fixture = WriteFileFixture::new("denied");
+    let tx = fixture.begin();
+    let (ok, result) = fixture.write_with_header(tx, "import { inspect } from 'node:util';");
+    assert!(!ok, "a forbidden import must be refused: {result}");
+    assert_eq!(result["code"], json!("policy_denied"), "{result}");
+    assert_eq!(
+        fixture.adapter.validations(),
+        0,
+        "a denied write_file must not run the checker on any rank-shifted symbol: {result}"
+    );
+    assert_eq!(fixture.staged_writes(tx), 0, "the denial restores the tx");
+}
+
+#[test]
+fn write_file_validates_an_allowed_import_once() {
+    let mut fixture = WriteFileFixture::new("allowed");
+    let tx = fixture.begin();
+    let (ok, result) = fixture.write_with_header(tx, "import type { Shape } from './types';");
+    assert!(ok, "an allowed import stages: {result}");
+    let import = result["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|symbol| symbol["kind"] == json!("import"))
+        .unwrap()["symbol_id"]
+        .clone();
+    assert!(
+        result["created_symbols"]
+            .as_array()
+            .unwrap()
+            .contains(&import),
+        "{result}"
+    );
+    assert_eq!(
+        result["reordered_symbols"].as_array().unwrap().len(),
+        4,
+        "every declaration shifted: {result}"
+    );
+    assert_eq!(result["advisory_diagnostics"], json!([]), "{result}");
+    assert_eq!(
+        fixture.adapter.validations(),
+        1,
+        "the finished file is validated once, not once per staged symbol: {result}"
+    );
+    let (ok, result) = fixture.tool("commit", json!({ "tx_id": tx }));
+    assert!(ok, "commit: {result}");
 }
