@@ -426,6 +426,7 @@ impl CrateIndex {
     }
 
     /// Build the name index for an import, including workspace dependencies when present.
+    #[cfg(test)]
     pub fn build_in(snap: &Snapshot, root: Option<&Path>) -> Self {
         Self::build_cached(snap, root, &mut crate::check::CheckState::default())
     }
@@ -474,7 +475,9 @@ impl CrateIndex {
         for c in snap.containers.values().filter(|c| c.language == "rust") {
             let parent = idx.ctr_mod[&c.container_id].clone();
             for sv in ctr_syms(&c.container_id) {
-                if sv.kind != "mod" {
+                // Only a `#[path]` attribute on an out-of-line module re-keys it: rule out the
+                // common inline modules (whole test modules) without a full parse.
+                if sv.kind != "mod" || !sv.body.contains("path") || is_inline_mod(&sv.body) {
                     continue;
                 }
                 let Ok(Item::Mod(m)) = parse_single_item(&sv.body) else {
@@ -954,6 +957,26 @@ impl CrateIndex {
         }
         (v.edges.into_iter().collect(), v.unresolved)
     }
+}
+
+/// Whether the `mod` item `body` lexes as an inline module (`mod name { .. }`): its `mod name`
+/// is followed by a brace group. Lexing is far cheaper than parsing a whole test module; a body
+/// that does not lex answers `false` (the caller then parses it as before).
+fn is_inline_mod(body: &str) -> bool {
+    let Ok(tokens) = body.parse::<TokenStream>() else {
+        return false;
+    };
+    let mut after_mod = 0usize;
+    for token in tokens {
+        match (&token, after_mod) {
+            (TokenTree::Ident(ident), 0) if ident == "mod" => after_mod = 1,
+            (TokenTree::Ident(_), 1) => after_mod = 2,
+            (TokenTree::Group(group), 2) => return group.delimiter() == Delimiter::Brace,
+            (_, 0) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {

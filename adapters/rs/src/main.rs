@@ -225,14 +225,14 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
     match method {
         "import_repo" => {
             let root = PathBuf::from(str_param(params, "repo_root"));
-            let snap = import::import_repo(&root)?;
+            let snap = import::import_repo_cached(&root, state)?;
             state.note_root(&root);
             Ok(serde_json::to_value(snap).unwrap())
         }
         "import_files" => {
             let root = PathBuf::from(str_param(params, "repo_root"));
             let files: Vec<String> = decode(params, "files")?;
-            let snap = import::import_files(&root, &files)?;
+            let snap = import::import_files_cached(&root, &files, state)?;
             state.note_root(&root);
             Ok(serde_json::to_value(snap).unwrap())
         }

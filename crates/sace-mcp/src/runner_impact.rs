@@ -390,53 +390,6 @@ pub(crate) fn impl_type_names(display_name: &str) -> Vec<&str> {
     }
 }
 
-/// Whether `sv` depends on `target` (resolved edge or structural parent).
-/// Package prefix (`""` or `crates/x/`) of a Rust LIBRARY source file `path` (`<pkg>src/...`),
-/// or `None` for files outside a `src/` dir (integration tests, benches, examples, build scripts),
-/// which no other crate can import.
-fn rust_src_package(path: &str) -> Option<&str> {
-    let at = if path.starts_with("src/") {
-        0
-    } else {
-        path.find("/src/")? + 1
-    };
-    Some(&path[..at])
-}
-
-/// `Some(reason)` when a visited crate-public (`pub`) Rust item lives in a library package of a
-/// MULTI-package workspace. The Rust adapter resolves edges within one package only (its own
-/// `tests/` included), so callers in OTHER workspace crates are invisible to the reverse BFS:
-/// selection is sound only for edits whose impact stays crate-private.
-fn cross_crate_gap(
-    store: &dyn ObjectStore,
-    snapshot_id: &str,
-    exported: &BTreeMap<String, String>,
-) -> Result<Option<String>, StoreError> {
-    if exported.is_empty() {
-        return Ok(None);
-    }
-    let paths = store.container_paths_in_snapshot(snapshot_id)?;
-    let roots: BTreeSet<&str> = paths
-        .iter()
-        .filter_map(|p| {
-            p.strip_suffix("src/lib.rs")
-                .or_else(|| p.strip_suffix("src/main.rs"))
-        })
-        .filter(|pkg| pkg.is_empty() || pkg.ends_with('/'))
-        .collect();
-    for (pkg, name) in exported {
-        let library = paths.contains(&format!("{pkg}src/lib.rs"));
-        if library && roots.iter().any(|r| *r != pkg.as_str()) {
-            let shown = if pkg.is_empty() { "." } else { pkg.as_str() };
-            return Ok(Some(format!(
-                "`pub` item `{name}` of library package `{shown}` may be used by other workspace \
-                 crates, whose cross-crate edges the graph does not resolve"
-            )));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether the PHP symbol `sv` (in a test file) is a method `PHPUnit` runs as a test: named
 /// `test*` (`test_x` / `testX`) or marked `#[Test]` / `@test`, and declared public and
 /// non-static. Accepts both qualified (`ClassName::test_x`, as the PHP adapter emits) and bare
@@ -757,11 +710,13 @@ impl ImpactPolicy for SuitePolicy<'_> {
         }
     }
 
+    /// Crate-visible Rust library items (`pub`), plus every `impl`: a trait impl adds methods to
+    /// a type whatever its own visibility says.
     fn external_scope<'a>(&self, sv: &SymbolVersion, path: &'a str) -> Option<&'a str> {
         (sv.alive
-            && self.adapter.is_public(sv)
+            && (self.adapter.is_public(sv) || sv.kind == "impl")
             && (sv.language == "rust" || crate::runner_port::has_ext(path, &["rs"])))
-        .then(|| rust_src_package(path))
+        .then(|| crate::rust_cross_crate::rust_src_package(path))
         .flatten()
     }
 
@@ -769,9 +724,10 @@ impl ImpactPolicy for SuitePolicy<'_> {
         &self,
         store: &dyn ObjectStore,
         snapshot: &str,
-        scopes: &BTreeMap<String, String>,
+        scopes: &BTreeMap<String, Vec<SymbolVersion>>,
+        visited: &BTreeSet<SymbolId>,
     ) -> Result<Option<String>, StoreError> {
-        cross_crate_gap(store, snapshot, scopes)
+        crate::rust_cross_crate::cross_crate_gap(store, snapshot, scopes, visited)
     }
 }
 
@@ -1935,9 +1891,305 @@ mod tests {
         .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["t"]);
-        assert_eq!(rust_src_package("src/lib.rs"), Some(""));
-        assert_eq!(rust_src_package("crates/x/src/bin/m.rs"), Some("crates/x/"));
-        assert_eq!(rust_src_package("crates/x/tests/t.rs"), None);
+    }
+
+    /// A resolved two-crate workspace: `crates/b` depends on `crates/a` (its root's `dep_order`
+    /// names `a`'s root, as the Rust adapter records it), `b::g` calls `a::f`, and `b`'s
+    /// integration test `t` calls `g`. `edit` adjusts symbols and containers before hashing.
+    fn resolved_workspace(edit: impl FnOnce(&mut Vec<SymbolVersion>, &mut Snapshot)) -> Snapshot {
+        let mut syms = vec![
+            sym("f", "ca", "rust", "function", "f", "pub fn f() {}", &[]),
+            sym("f2", "cai", "rust", "function", "f2", "pub fn f2() {}", &[]),
+            sym(
+                "g",
+                "cb",
+                "rust",
+                "function",
+                "g",
+                "pub fn g() { a::f() }",
+                &["f"],
+            ),
+            sym(
+                "t",
+                "cbt",
+                "rust",
+                "function",
+                "t",
+                "#[test]\nfn t() { b::g() }",
+                &["g"],
+            ),
+        ];
+        let mut probe = Snapshot::default();
+        edit(&mut syms, &mut probe);
+        let mut snap = snapshot(
+            &[
+                ("ca", "rust", "crates/a/src/lib.rs"),
+                ("cai", "rust", "crates/a/src/inner.rs"),
+                ("cb", "rust", "crates/b/src/lib.rs"),
+                ("cbt", "rust", "crates/b/tests/t.rs"),
+            ],
+            syms,
+        );
+        let cb = snap.containers.get_mut("cb").unwrap();
+        cb.dep_order = vec![sace_model::DepOrderEntry {
+            container_id: "ca".into(),
+            side_effect_only: true,
+        }];
+        for (cid, c) in probe.containers {
+            let target = snap.containers.get_mut(&cid).unwrap();
+            target.dep_order.extend(c.dep_order);
+            target.external_imports.extend(c.external_imports);
+        }
+        for c in snap.containers.values_mut() {
+            c.rehash();
+        }
+        snap.compute_id();
+        snap
+    }
+
+    fn plan_for(snap: Snapshot, seeds: &[&str]) -> ImpactTestPlan {
+        let (store, snap_id) = store_of(snap);
+        find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap_id,
+            &ids(seeds),
+            &BTreeSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn with_imports(snap: &mut Snapshot, cid: &str, imports: &[&str], deps: &[&str]) {
+        let mut c = Container::new(cid, "rust", "module", "", false);
+        c.external_imports = imports.iter().map(|i| (*i).to_string()).collect();
+        c.dep_order = deps
+            .iter()
+            .map(|d| sace_model::DepOrderEntry {
+                container_id: (*d).to_string(),
+                side_effect_only: false,
+            })
+            .collect();
+        snap.containers.insert(cid.to_string(), c);
+    }
+
+    #[test]
+    fn resolved_cross_crate_callers_narrow_to_the_dependent_crate() {
+        let plan = plan_for(resolved_workspace(|_, _| {}), &["f"]);
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["t"]);
+        assert_eq!(plan.suggested_filters["cargo"], ["--", "t"]);
+        // A resolved `use a::inner::f2;` (its home container is in `b`'s `dep_order`).
+        let snap = resolved_workspace(|syms, snap| {
+            syms.push(sym(
+                "h",
+                "cb",
+                "rust",
+                "function",
+                "h",
+                "pub fn h() { f2() }",
+                &["f2"],
+            ));
+            syms.push(sym(
+                "t2",
+                "cbt",
+                "rust",
+                "function",
+                "t2",
+                "#[test]\nfn t2() { b::h() }",
+                &["h"],
+            ));
+            with_imports(snap, "cb", &["use a::inner::f2;"], &["cai"]);
+        });
+        let plan = plan_for(snap, &["f2"]);
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["t2"]);
+        // `a::inner::f` names the visited `f` only by its last segment: it resolved to `inner`'s
+        // own `f`, so it hides no caller.
+        let snap = resolved_workspace(|syms, _| {
+            syms.push(sym(
+                "f_inner",
+                "cai",
+                "rust",
+                "function",
+                "f",
+                "pub fn f() {}",
+                &[],
+            ));
+            syms.push(sym(
+                "h",
+                "cb",
+                "rust",
+                "function",
+                "h",
+                "pub fn h() { a::inner::f() }",
+                &["f_inner"],
+            ));
+        });
+        let plan = plan_for(snap, &["f"]);
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["t"]);
+    }
+
+    #[test]
+    fn a_library_nobody_depends_on_needs_no_cross_crate_fallback() {
+        let snap = resolved_workspace(|syms, snap| {
+            syms.retain(|s| s.symbol_id != "g" && s.symbol_id != "t");
+            syms.push(sym(
+                "ta",
+                "cat",
+                "rust",
+                "function",
+                "ta",
+                "#[test]\nfn ta() { a::f() }",
+                &["f"],
+            ));
+            // `b` now depends on `c`, not on `a`: the graph still holds resolved crate edges.
+            with_imports(snap, "cb", &[], &[]);
+        });
+        let mut snap = snap;
+        let mut cat = Container::new("cat", "rust", "module", "crates/a/tests/at.rs", false);
+        cat.members = vec!["ta".into()];
+        cat.rehash();
+        snap.containers.insert("cat".into(), cat);
+        let mut cc = Container::new("cc", "rust", "crate_root", "crates/c/src/lib.rs", false);
+        cc.rehash();
+        snap.containers.insert("cc".into(), cc);
+        let cb = snap.containers.get_mut("cb").unwrap();
+        cb.dep_order = vec![sace_model::DepOrderEntry {
+            container_id: "cc".into(),
+            side_effect_only: true,
+        }];
+        cb.rehash();
+        snap.compute_id();
+        let plan = plan_for(snap, &["f"]);
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["ta"]);
+    }
+
+    /// Hostile cross-crate cases the graph cannot vouch for: each must fall back with a reason.
+    #[test]
+    fn hidden_cross_crate_callers_force_fallback() {
+        type Edit = fn(&mut Vec<SymbolVersion>, &mut Snapshot);
+        let cases: [(&str, &[&str], Edit, &str); 7] = [
+            (
+                "file glob",
+                &["f"],
+                |_, snap| with_imports(snap, "cb", &["use a::*;"], &["ca"]),
+                "glob-imports `a::…::*`",
+            ),
+            (
+                "body glob",
+                &["f"],
+                |syms, _| {
+                    syms.push(sym(
+                        "h",
+                        "cb",
+                        "rust",
+                        "function",
+                        "h",
+                        "fn h() { use a::prelude::*; }",
+                        &[],
+                    ));
+                },
+                "glob-imports `a::…::*`",
+            ),
+            (
+                "trait",
+                &["f", "tr"],
+                |syms, _| {
+                    syms.push(sym(
+                        "tr",
+                        "ca",
+                        "rust",
+                        "trait",
+                        "Tr",
+                        "pub trait Tr { fn m(&self); }",
+                        &[],
+                    ));
+                },
+                "is a trait",
+            ),
+            (
+                "macro",
+                &["f"],
+                |syms, _| {
+                    let mut mac = sym(
+                        "mac",
+                        "ca",
+                        "rust",
+                        "macro",
+                        "mac",
+                        "#[macro_export]\nmacro_rules! mac { () => { $crate::f() } }",
+                        &["f"],
+                    );
+                    mac.refs = [DependencyEdge {
+                        to: "f".into(),
+                        kind: EdgeKind::References,
+                    }]
+                    .into();
+                    syms.push(mac);
+                },
+                "is a macro",
+            ),
+            (
+                "method call",
+                &["f"],
+                |syms, _| {
+                    let mut imp = sym("imp", "ca", "rust", "impl", "impl_S", "impl S {}", &[]);
+                    imp.visibility = "private".into();
+                    let mut bump = sym(
+                        "bump",
+                        "ca",
+                        "rust",
+                        "function",
+                        "bump",
+                        "pub fn bump(&self) { f() }",
+                        &["f"],
+                    );
+                    bump.parent_id = Some("imp".into());
+                    syms.push(imp);
+                    syms.push(bump);
+                    syms.push(sym(
+                        "h",
+                        "cb",
+                        "rust",
+                        "function",
+                        "h",
+                        "pub fn h(s: &dyn std::any::Any) { s.bump() }",
+                        &[],
+                    ));
+                },
+                "calls a method `bump`",
+            ),
+            (
+                "unresolved path",
+                &["f"],
+                |syms, _| {
+                    syms.push(sym(
+                        "h",
+                        "cb",
+                        "rust",
+                        "function",
+                        "h",
+                        "pub fn h() { a::generated::f() }",
+                        &[],
+                    ));
+                },
+                "names `a::…::f`",
+            ),
+            (
+                "unresolved import",
+                &["f2"],
+                |_, snap| with_imports(snap, "cb", &["use a::inner::f2 as two;"], &["ca"]),
+                "imports `a::…::f2`",
+            ),
+        ];
+        for (name, seeds, edit, fragment) in cases {
+            let plan = plan_for(resolved_workspace(edit), seeds);
+            assert!(plan.fallback_to_full, "{name}: {plan:?}");
+            let reason = plan.fallback_reason.unwrap_or_default();
+            assert!(reason.contains(fragment), "{name}: {reason}");
+        }
     }
 
     #[test]

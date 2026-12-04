@@ -3179,26 +3179,166 @@ fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
             .any(|caller| caller["symbol_id"] == total),
         "{callers}"
     );
-    assert!(
-        selected["tests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|selected_test| selected_test["symbol_id"] == test),
-        "{selected}"
-    );
+    // The adapter resolved the workspace (`app_b` -> `lib_a`), so the cross-crate caller is an
+    // ordinary edge: exactly the dependent crate's test runs, no full-suite fallback.
+    let tests: Vec<&Value> = selected["tests"].as_array().unwrap().iter().collect();
+    assert_eq!(tests.len(), 1, "{selected}");
+    assert_eq!(tests[0]["symbol_id"], test, "{selected}");
     assert_eq!(
         selected["fallback_to_full"].as_bool(),
-        Some(true),
+        Some(false),
         "{selected}"
     );
-    let reason = selected["fallback_reason"].as_str().unwrap();
-    assert!(
-        reason.starts_with("`pub` item ")
-            && reason.contains(" of library package ")
-            && reason.contains("may be used by other workspace crates"),
-        "{selected}"
-    );
+}
+
+/// One cross-crate impact case: files written over the two-crate workspace (whose `app_b` has a
+/// `checks_total` integration test of `app_b::workspace_total`), and whether editing `scale`
+/// must fall back (`Some(reason fragment)`) or select exactly `checks_total` (`None`).
+struct CrossCrateCase {
+    name: &'static str,
+    files: &'static [(&'static str, &'static str)],
+    fallback: Option<&'static str>,
+}
+
+const CROSS_CRATE_CASES: &[CrossCrateCase] = &[
+    CrossCrateCase {
+        name: "qualified path",
+        files: &[(
+            "crates/app_b/src/lib.rs",
+            "pub fn workspace_total() -> u32 {\n    lib_a::scale(7)\n}\n",
+        )],
+        fallback: None,
+    },
+    CrossCrateCase {
+        name: "aliased import",
+        files: &[(
+            "crates/app_b/src/lib.rs",
+            "use lib_a::scale as times_two;\n\npub fn workspace_total() -> u32 {\n    times_two(7)\n}\n",
+        )],
+        fallback: None,
+    },
+    CrossCrateCase {
+        name: "pub use re-export",
+        files: &[
+            (
+                "crates/lib_a/src/lib.rs",
+                "pub mod inner;\npub mod old;\n\npub use inner::scale;\n",
+            ),
+            (
+                "crates/lib_a/src/inner.rs",
+                "pub fn scale(x: u32) -> u32 {\n    x * 2\n}\n",
+            ),
+            (
+                "crates/app_b/src/lib.rs",
+                "pub fn workspace_total() -> u32 {\n    lib_a::scale(7)\n}\n",
+            ),
+        ],
+        fallback: None,
+    },
+    CrossCrateCase {
+        name: "glob import",
+        files: &[(
+            "crates/app_b/src/lib.rs",
+            "use lib_a::*;\n\npub fn workspace_total() -> u32 {\n    scale(7)\n}\n",
+        )],
+        fallback: Some("glob-imports `lib_a::…::*`"),
+    },
+    CrossCrateCase {
+        name: "trait method dispatch",
+        files: &[
+            (
+                "crates/lib_a/src/lib.rs",
+                "pub mod old;\n\npub fn scale(x: u32) -> u32 {\n    x * 2\n}\n\npub trait Shape {\n    fn area(&self) -> u32;\n}\n\npub struct Square(pub u32);\n\nimpl Shape for Square {\n    fn area(&self) -> u32 {\n        scale(self.0)\n    }\n}\n",
+            ),
+            (
+                "crates/app_b/src/lib.rs",
+                "use lib_a::Shape;\n\npub fn workspace_total() -> u32 {\n    lib_a::Square(7).area()\n}\n",
+            ),
+        ],
+        fallback: Some("is a trait impl"),
+    },
+    CrossCrateCase {
+        name: "macro call",
+        files: &[
+            (
+                "crates/lib_a/src/lib.rs",
+                "pub mod old;\n\npub fn scale(x: u32) -> u32 {\n    x * 2\n}\n\n#[macro_export]\nmacro_rules! doubled {\n    ($x:expr) => {\n        $crate::scale($x)\n    };\n}\n",
+            ),
+            (
+                "crates/app_b/src/lib.rs",
+                "pub fn workspace_total() -> u32 {\n    lib_a::doubled!(7)\n}\n",
+            ),
+        ],
+        fallback: Some("is a macro"),
+    },
+    CrossCrateCase {
+        name: "unresolved cross-crate path",
+        files: &[
+            (
+                "crates/lib_a/src/lib.rs",
+                "pub mod old;\n\npub fn scale(x: u32) -> u32 {\n    x * 2\n}\n\nmacro_rules! expose {\n    ($name:ident) => {\n        pub mod generated {\n            pub use super::$name;\n        }\n    };\n}\n\nexpose!(scale);\n",
+            ),
+            (
+                "crates/app_b/src/lib.rs",
+                "pub fn workspace_total() -> u32 {\n    lib_a::generated::scale(7)\n}\n",
+            ),
+        ],
+        fallback: Some("names `lib_a::…::scale`"),
+    },
+];
+
+/// Soundness matrix of cross-crate selection on a real adapter import: callers the graph resolves
+/// (qualified paths, aliases, `pub use` re-exports) narrow to the dependent crate's test; glob
+/// imports, trait dispatch, macro expansion and references the graph could not resolve fall back.
+#[test]
+fn rust_cross_crate_impact_soundness_matrix() {
+    let _guard = engine_test_guard();
+    let tmp = unique_tmp("cross_crate_matrix");
+    let adapter = spawn_rs_adapter(&tmp.join("scratch"));
+    for case in CROSS_CRATE_CASES {
+        let repo = tmp.join(case.name.replace(' ', "_"));
+        write_two_crate_workspace(&repo);
+        write_file(
+            &repo,
+            "crates/app_b/tests/workspace.rs",
+            "#[test]\nfn checks_total() {\n    app_b::workspace_total();\n}\n",
+        );
+        fs::remove_file(repo.join("crates/app_b/src/other.rs")).unwrap();
+        for (path, text) in case.files {
+            write_file(&repo, path, text);
+        }
+        let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+        let scale = find_sym(&snapshot, "scale").symbol_id.clone();
+        let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
+        let mut store = SqliteStore::open(repo.join("impact.sace.db"), 8).unwrap();
+        store.ensure_root(snapshot, "main").unwrap();
+        let mut mcp = Mcp {
+            server: McpServer::new(3, 64),
+            store,
+            adapter: &adapter,
+        };
+        let selected = mcp.ok(
+            "find_impacted_tests",
+            json!({ "ref": "main", "symbol_ids": [scale] }),
+        );
+        let name = case.name;
+        let fallback = selected["fallback_to_full"].as_bool();
+        let reason = selected["fallback_reason"].as_str().unwrap_or_default();
+        match case.fallback {
+            None => {
+                assert_eq!(fallback, Some(false), "{name}: {selected}");
+                let tests: Vec<&Value> = selected["tests"].as_array().unwrap().iter().collect();
+                assert_eq!(tests.len(), 1, "{name}: {selected}");
+                assert_eq!(tests[0]["symbol_id"], test, "{name}: {selected}");
+            }
+            Some(fragment) => {
+                assert_eq!(fallback, Some(true), "{name}: {selected}");
+                assert!(reason.contains(fragment), "{name}: {selected}");
+            }
+        }
+    }
+    drop(adapter);
+    fs::remove_dir_all(&tmp).unwrap();
 }
 
 #[test]

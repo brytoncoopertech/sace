@@ -52,12 +52,18 @@ pub trait ImpactPolicy {
     /// adapter's [`crate::LanguageAdapter::test_probe_markers`]).
     fn probe_markers(&self) -> Vec<String>;
     fn structural_types<'a>(&self, symbol: &'a SymbolVersion) -> Vec<&'a str>;
+    /// The scope (e.g. a package) other code units could reach `symbol` from, or `None` when it
+    /// is private to its own unit.
     fn external_scope<'a>(&self, symbol: &SymbolVersion, path: &'a str) -> Option<&'a str>;
+    /// `Some(reason)` when callers of the `scopes` symbols (scope -> visited symbols with that
+    /// [`Self::external_scope`]) may hide outside the graph; `visited` holds every symbol the
+    /// walk reached.
     fn external_gap(
         &self,
         store: &dyn ObjectStore,
         snapshot: &str,
-        scopes: &BTreeMap<String, String>,
+        scopes: &BTreeMap<String, Vec<SymbolVersion>>,
+        visited: &BTreeSet<SymbolId>,
     ) -> Result<Option<String>, StoreError>;
 }
 
@@ -308,8 +314,8 @@ fn plan(
     let mut depth = 0usize;
     let mut tests: BTreeMap<SymbolId, ImpactedTest> = BTreeMap::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
-    // A policy-defined scope and a representative visited symbol for coverage diagnostics.
-    let mut exported: BTreeMap<String, String> = BTreeMap::new();
+    // Visited symbols per policy-defined external scope, for the external coverage check.
+    let mut exported: BTreeMap<String, Vec<SymbolVersion>> = BTreeMap::new();
     while !frontier.is_empty() {
         for id in &frontier {
             depth_of.insert(id.clone(), depth);
@@ -362,7 +368,8 @@ fn plan(
             if let Some(pkg) = policy.external_scope(sv, &path) {
                 exported
                     .entry(pkg.to_string())
-                    .or_insert_with(|| sv.display_name.clone());
+                    .or_default()
+                    .push(sv.clone());
             }
             if test.as_ref().is_none_or(Vec::is_empty) {
                 names.insert(sv.display_name.clone());
@@ -399,7 +406,8 @@ fn plan(
         reason = coverage_gap(store, snapshot_id, &names)?;
     }
     if reason.is_none() {
-        reason = policy.external_gap(store, snapshot_id, &exported)?;
+        let visited: BTreeSet<SymbolId> = depth_of.keys().cloned().collect();
+        reason = policy.external_gap(store, snapshot_id, &exported, &visited)?;
     }
 
     // 4. No test reached: fail open when the snapshot holds no test symbol at all.

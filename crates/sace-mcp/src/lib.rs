@@ -19,6 +19,7 @@ pub mod runtime_trace;
 
 pub mod runner_impact;
 mod runner_port;
+mod rust_cross_crate;
 mod seam_signals;
 pub mod stage_batch;
 pub mod test_runner;
