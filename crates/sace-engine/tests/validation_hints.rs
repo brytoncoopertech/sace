@@ -164,7 +164,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: true
+            direct_packages_only: true,
+            ..ValidationHints::default()
         }]
     );
 
@@ -185,7 +186,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen_compat.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
 
@@ -204,7 +206,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
 
@@ -221,7 +224,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
 
@@ -240,7 +244,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
 
@@ -252,7 +257,8 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
 
@@ -313,13 +319,61 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     assert_eq!(
         *rust_seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
     );
     assert_eq!(
         *txt_seen.lock().expect("lock"),
         vec![ValidationHints {
-            direct_packages_only: false
+            direct_packages_only: false,
+            ..ValidationHints::default()
         }]
+    );
+}
+
+/// #281: interactive checks (`stage_write`, `validate_staged`, used by `preview_tx` and
+/// multi-step tools) are marked `advisory` so an adapter may narrow them; `commit`'s Phase 1
+/// is never advisory, so it keeps the full check.
+#[test]
+fn interactive_checks_are_advisory_and_commit_is_not() {
+    let (snap, sv, _) = base_snapshot();
+    let (mut store, _) = sace_engine::MemoryStore::init_with_root(snap, "main");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let adapter = RecordingAdapter {
+        lang: "rust",
+        compat: CompatClass::Compatible,
+        aux: Vec::new(),
+        seen: Arc::clone(&seen),
+    };
+    let mut engine = CommitEngine::new(2);
+    let tx = engine
+        .begin_tx(&mut store, "agent", "main")
+        .expect("begin_tx");
+    let mut edited = sv;
+    edited.body = "pub fn f() -> u32 { 2 }".into();
+    engine
+        .stage_write(&store, &adapter, tx, edited, BTreeSet::new())
+        .expect("stage_write");
+    let staged: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert!(
+        !staged.is_empty() && staged.iter().all(|h| h.advisory && !h.direct_packages_only),
+        "stage_write: {staged:?}"
+    );
+
+    engine
+        .validate_staged(&store, &adapter, tx)
+        .expect("validate_staged");
+    let previewed: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert!(
+        !previewed.is_empty() && previewed.iter().all(|h| h.advisory),
+        "validate_staged: {previewed:?}"
+    );
+
+    engine.commit(&mut store, &adapter, tx).expect("commit");
+    let committed: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert!(
+        !committed.is_empty() && committed.iter().all(|h| !h.advisory),
+        "commit must run the full (non-advisory) check: {committed:?}"
     );
 }

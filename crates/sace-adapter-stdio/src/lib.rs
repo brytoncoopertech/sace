@@ -383,6 +383,27 @@ impl StdioHealth {
 /// Override per adapter with [`StdioAdapter::with_probe_timeout`].
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Environment variable bounding every non-probe sidecar RPC, in milliseconds (#281); `0`
+/// disables the bound. Unset or unparsable means [`DEFAULT_RPC_TIMEOUT`].
+pub const RPC_TIMEOUT_ENV: &str = "SACE_ADAPTER_RPC_TIMEOUT_MS";
+
+/// Default bound of a non-probe sidecar RPC (#281): a hung sidecar used to wedge its worker
+/// slot, and every request queued behind it, forever. A call that misses it kills and reaps the
+/// worker and fails closed; the NEXT call respawns a fresh one.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// The non-probe RPC bound for a raw [`RPC_TIMEOUT_ENV`] value (`None` = unbounded).
+fn parse_rpc_timeout(raw: Option<&str>) -> Option<Duration> {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Some(DEFAULT_RPC_TIMEOUT),
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => Some(DEFAULT_RPC_TIMEOUT),
+        },
+    }
+}
+
 /// Supervised subprocess JSON-RPC client implementing [`LanguageAdapter`] for any external
 /// sidecar (see the crate docs for the respawn / generation-fence protocol).
 pub struct StdioAdapter {
@@ -407,6 +428,8 @@ pub struct StdioAdapter {
     health: StdioHealth,
     /// Deadline of the startup `validation_auxiliary_files` probe (issue #167).
     probe_timeout: Duration,
+    /// Deadline of every other RPC (#281; `None` = unbounded), from [`RPC_TIMEOUT_ENV`].
+    rpc_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for StdioAdapter {
@@ -491,6 +514,7 @@ impl StdioAdapter {
             last_used_ms: AtomicU64::new(0),
             health: StdioHealth::new(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            rpc_timeout: parse_rpc_timeout(std::env::var(RPC_TIMEOUT_ENV).ok().as_deref()),
         }
     }
 
@@ -532,6 +556,14 @@ impl StdioAdapter {
     /// and reaped, and the probe fails open to no auxiliary files.
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
+        self
+    }
+
+    /// Bound every non-probe RPC by `timeout` (`None` = unbounded) instead of the
+    /// [`RPC_TIMEOUT_ENV`] / [`DEFAULT_RPC_TIMEOUT`] bound (#281).
+    #[must_use]
+    pub fn with_rpc_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.rpc_timeout = timeout;
         self
     }
 
@@ -721,6 +753,8 @@ impl StdioAdapter {
         params: &P,
         deadline: Option<Duration>,
     ) -> Result<Value, CallError> {
+        // Probes pass their own (shorter) deadline; everything else is bounded too (#281).
+        let deadline = deadline.or(self.rpc_timeout);
         let max_retries = u32::from(retry_safe(method));
         let mut st = self.lock_state();
         let mut attempts_left = max_retries;
@@ -1122,11 +1156,15 @@ impl LanguageAdapter for StdioAdapter {
         let seeds = self.validation_seeds(overlay_snapshot, to_check);
         let sliced = Self::slice_closure(overlay_snapshot, &seeds);
         let to_check_vec: Vec<&String> = to_check.iter().collect();
-        let rest = if hints.direct_packages_only {
-            json!({ "to_check": to_check_vec, "direct_packages_only": true })
-        } else {
-            json!({ "to_check": to_check_vec })
-        };
+        let mut rest = json!({ "to_check": to_check_vec });
+        if let Value::Object(fields) = &mut rest {
+            if hints.direct_packages_only {
+                fields.insert("direct_packages_only".into(), Value::Bool(true));
+            }
+            if hints.advisory {
+                fields.insert("advisory".into(), Value::Bool(true));
+            }
+        }
         match self.call(
             "validate_scoped",
             SnapshotParams {
@@ -1711,6 +1749,75 @@ mod tests {
             None,
             "the probe must not respawn the staller"
         );
+    }
+
+    #[test]
+    fn rpc_timeout_env_parses_default_disable_and_override() {
+        assert_eq!(
+            super::parse_rpc_timeout(None),
+            Some(super::DEFAULT_RPC_TIMEOUT)
+        );
+        assert_eq!(
+            super::parse_rpc_timeout(Some(" ")),
+            Some(super::DEFAULT_RPC_TIMEOUT)
+        );
+        assert_eq!(
+            super::parse_rpc_timeout(Some("0")),
+            None,
+            "0 disables the bound"
+        );
+        assert_eq!(
+            super::parse_rpc_timeout(Some("250")),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            super::parse_rpc_timeout(Some("soon")),
+            Some(super::DEFAULT_RPC_TIMEOUT)
+        );
+        assert_eq!(super::DEFAULT_RPC_TIMEOUT, Duration::from_mins(2));
+    }
+
+    /// #281: a sidecar that hangs on an ordinary (non-probe) RPC used to block its worker slot,
+    /// and every call queued behind it, forever. The call now fails closed after the RPC
+    /// deadline, the hung child is killed and reaped, and the next call respawns a live one.
+    #[test]
+    fn a_hung_sidecar_rpc_times_out_and_the_next_call_respawns() {
+        // Answers every request except `hang`, on which it stops reading and never replies.
+        let script = r#"while IFS= read -r line; do
+            case "$line" in *'"method":"hang"'*) exec sleep 60;; esac
+            printf '{"id":1,"ok":true,"result":%s}\n' "$$"
+        done"#;
+        let adapter =
+            StdioAdapter::spawn("rust", SoundnessMode::StaticSound, "sh", &["-c", script])
+                .expect("spawn the scripted sidecar")
+                .with_rpc_timeout(Some(PROBE_TIMEOUT));
+        let first = adapter
+            .call_raw("echo", json!({}))
+            .expect("a live sidecar answers");
+        let hung_pid = adapter.child_pid().expect("a live child");
+        assert_eq!(first, json!(hung_pid));
+
+        let (reply, elapsed) = timed(|| adapter.call_raw("hang", json!({})));
+        let err = reply.expect_err("a hung RPC must fail closed");
+        assert!(err.contains("timed out during `hang`"), "{err}");
+        assert!(
+            elapsed >= PROBE_TIMEOUT,
+            "returned before the deadline: {elapsed:?}"
+        );
+        assert!(elapsed < PROMPT, "the RPC hung for {elapsed:?}");
+        assert_eq!(adapter.child_pid(), None, "the hung child must be retired");
+        assert!(
+            !pid_exists(hung_pid),
+            "hung child {hung_pid} was not killed and reaped"
+        );
+
+        // The slot is not wedged: the next call respawns a fresh generation and is answered.
+        let (next, elapsed) = timed(|| adapter.call_raw("echo", json!({})));
+        let pid = adapter.child_pid().expect("respawned");
+        assert_eq!(next.expect("the next call is answered"), json!(pid));
+        assert_ne!(pid, hung_pid);
+        assert!(adapter.generation() >= 1);
+        assert!(elapsed < PROMPT, "the next call waited {elapsed:?}");
     }
 
     #[test]

@@ -200,18 +200,26 @@ fn builtin_is_only_for_markdown() {
     let base = std::env::temp_dir().join(format!("sace-mcp-md-bad-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let out = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
-        .args([
-            "--db",
-            base.join("x.db").to_str().unwrap(),
-            "--adapter",
-            "rust=builtin",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported built-in adapter"));
+    let refusal = |spec: &str| {
+        let out = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
+            .args([
+                "--db",
+                base.join("x.db").to_str().unwrap(),
+                "--adapter",
+                spec,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{spec} must be refused");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // A language with no in-process adapter at all.
+    let stderr = refusal("lean=builtin");
+    assert!(stderr.contains("unsupported built-in adapter"), "{stderr}");
+    // #281: Rust is built in, but only `sace-server` hosts it; `sace-mcp` still refuses it.
+    let stderr = refusal("rust=builtin");
+    assert!(stderr.contains("served by `sace-server`"), "{stderr}");
     let _ = fs::remove_dir_all(&base);
 }
 

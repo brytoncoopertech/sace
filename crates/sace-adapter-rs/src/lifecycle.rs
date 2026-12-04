@@ -18,14 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How often the watchdog checks the parent. On Windows every check spawns `tasklist`, so it
 /// runs once a second instead of ten times.
-pub const WATCHDOG_PERIOD: std::time::Duration = if cfg!(windows) {
+pub(crate) const WATCHDOG_PERIOD: std::time::Duration = if cfg!(windows) {
     std::time::Duration::from_secs(1)
 } else {
     std::time::Duration::from_millis(100)
 };
 
 /// Every descendant of `root` in a `(pid, ppid)` table, parents before children.
-pub fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
+pub(crate) fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
     let mut kids: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (pid, ppid) in table {
         kids.entry(*ppid).or_default().push(*pid);
@@ -46,7 +46,7 @@ pub fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
 
 /// Kill every descendant of this process, parents first so nothing respawns: `kill -KILL` on
 /// unix, `taskkill /F /T` on Windows. The process lister itself is never targeted.
-pub fn kill_descendants() {
+pub(crate) fn kill_descendants() {
     let Some((rows, lister)) = process_table() else {
         return;
     };
@@ -77,7 +77,7 @@ pub fn kill_descendants() {
 /// ([`windows_parent`]) and then polled with `tasklist` ([`parse_tasklist_pid_alive`]), matching
 /// its image name too so a recycled pid does not keep the adapter alive. When the parent cannot
 /// be identified only the pipe check runs.
-pub fn start_watchdog() {
+pub(crate) fn start_watchdog() {
     if !(cfg!(unix) || cfg!(windows)) {
         return;
     }
@@ -109,7 +109,7 @@ pub fn start_watchdog() {
 }
 
 /// Watchdog ticks between two stdout probes ([`stdout_reader_gone`]): about once a second.
-pub const PROBE_EVERY_TICKS: u32 = if cfg!(windows) { 1 } else { 10 };
+pub(crate) const PROBE_EVERY_TICKS: u32 = if cfg!(windows) { 1 } else { 10 };
 
 /// Set by the stdin reader at EOF.
 static STDIN_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -118,13 +118,13 @@ static STDIN_CLOSED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// The stdin reader saw EOF: a running request may now be the last one anybody reads.
-pub fn note_stdin_closed() {
+pub(crate) fn note_stdin_closed() {
     STDIN_CLOSED.store(true, Ordering::SeqCst);
 }
 
 /// `true` before a request is handled; `false` with the stdout lock HELD, right before its
 /// reply is written, so a probe never lands after the last reply line.
-pub fn set_busy(busy: bool) {
+pub(crate) fn set_busy(busy: bool) {
     BUSY.store(busy, Ordering::SeqCst);
 }
 
@@ -132,7 +132,7 @@ pub fn set_busy(busy: bool) {
 /// space (JSON whitespace, so it only ever prefixes the reply line still being produced) and
 /// flush. Rust ignores `SIGPIPE`, so a pipe whose read end is closed reports `BrokenPipe` (on
 /// Windows `ERROR_NO_DATA`, which std also maps to `BrokenPipe`).
-pub fn probe(out: &mut impl std::io::Write) -> std::io::Result<()> {
+pub(crate) fn probe(out: &mut impl std::io::Write) -> std::io::Result<()> {
     out.write_all(b" ")?;
     out.flush()
 }
@@ -151,7 +151,7 @@ fn stdout_reader_gone() -> bool {
 }
 
 /// Nobody can ever read a reply: kill every descendant and exit at once.
-pub fn abandon(reason: &str) -> ! {
+pub(crate) fn abandon(reason: &str) -> ! {
     eprintln!("[sace-adapter-rs] {reason}; killing children and exiting");
     kill_descendants();
     std::process::exit(0)
@@ -159,11 +159,11 @@ pub fn abandon(reason: &str) -> ! {
 
 /// Consecutive "parent is gone" polls before the watchdog gives up. Unix reparenting is
 /// definitive; a Windows `tasklist` answer is confirmed once more.
-pub const PARENT_GONE_AFTER: u32 = if cfg!(windows) { 2 } else { 1 };
+pub(crate) const PARENT_GONE_AFTER: u32 = if cfg!(windows) { 2 } else { 1 };
 
 /// One row of the process table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessRow {
+pub(crate) struct ProcessRow {
     pub pid: u32,
     pub ppid: u32,
     /// Creation time (Windows FILETIME); `0` when unknown, as on unix.
@@ -172,14 +172,18 @@ pub struct ProcessRow {
 
 /// Parse `pid ppid [created]` lines: `ps -axo pid=,ppid=` on unix, the `powershell` CIM dump of
 /// [`process_table`] on Windows. Lines that do not start with two numbers are skipped.
-pub fn parse_process_table(text: &str) -> Vec<ProcessRow> {
+pub(crate) fn parse_process_table(text: &str) -> Vec<ProcessRow> {
     text.lines()
         .filter_map(|line| {
             let mut it = line.split_whitespace();
             let pid = it.next()?.parse().ok()?;
-            let ppid = it.next()?.parse().ok()?;
+            let parent = it.next()?.parse().ok()?;
             let created = it.next().and_then(|c| c.parse().ok()).unwrap_or(0);
-            Some(ProcessRow { pid, ppid, created })
+            Some(ProcessRow {
+                pid,
+                ppid: parent,
+                created,
+            })
         })
         .collect()
 }
@@ -187,7 +191,7 @@ pub fn parse_process_table(text: &str) -> Vec<ProcessRow> {
 /// [`descendants`] of `root`, ignoring any parent link where the child was created BEFORE its
 /// parent: Windows keeps a dead parent's pid in `ParentProcessId`, so once that pid is reused an
 /// unrelated, older process would otherwise look like our child.
-pub fn live_descendants(root: u32, rows: &[ProcessRow]) -> Vec<u32> {
+pub(crate) fn live_descendants(root: u32, rows: &[ProcessRow]) -> Vec<u32> {
     let created: BTreeMap<u32, u64> = rows.iter().map(|r| (r.pid, r.created)).collect();
     let table: Vec<(u32, u32)> = rows
         .iter()
@@ -227,7 +231,7 @@ fn process_table() -> Option<(Vec<ProcessRow>, u32)> {
 
 /// `pid ppid created` for every Windows process (`created` as FILETIME, `0` when unknown).
 /// Single quotes only, so the command line needs no escaping.
-pub const WINDOWS_PROCESS_QUERY: &str = concat!(
+pub(crate) const WINDOWS_PROCESS_QUERY: &str = concat!(
     "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, ",
     "$_.ParentProcessId, $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }) }",
 );
@@ -246,7 +250,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
 }
 
 /// `taskkill` arguments that force-kill each pid together with its whole tree.
-pub fn taskkill_args(pids: &[u32]) -> Vec<String> {
+pub(crate) fn taskkill_args(pids: &[u32]) -> Vec<String> {
     let mut args = vec!["/F".to_string(), "/T".to_string()];
     for pid in pids {
         args.push("/PID".to_string());
@@ -258,7 +262,7 @@ pub fn taskkill_args(pids: &[u32]) -> Vec<String> {
 /// The live parent of `own` in a process table, or `None` when it cannot be trusted: no row for
 /// `own`, no parent pid, the parent already exited, or its pid now belongs to a process created
 /// after `own` (Windows does not reparent, so `ParentProcessId` can name a recycled pid).
-pub fn windows_parent(own: u32, rows: &[ProcessRow]) -> Option<u32> {
+pub(crate) fn windows_parent(own: u32, rows: &[ProcessRow]) -> Option<u32> {
     let me = rows.iter().find(|r| r.pid == own)?;
     if me.ppid == 0 || me.ppid == own {
         return None;
@@ -269,7 +273,7 @@ pub fn windows_parent(own: u32, rows: &[ProcessRow]) -> Option<u32> {
 }
 
 /// Split one CSV line into fields; quoted fields may hold commas and `""` escapes.
-pub fn csv_fields(line: &str) -> Vec<String> {
+pub(crate) fn csv_fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
@@ -306,7 +310,7 @@ fn tasklist_rows(csv: &str) -> Vec<(String, u32)> {
 /// Is `pid` (with image name `image`, when known) alive per `tasklist /FI "PID eq <pid>" /FO CSV
 /// /NH` output? The pid must match a whole field, so pid `1` never matches `12`. `None` when
 /// the output is empty (the check itself failed, so nothing can be concluded).
-pub fn parse_tasklist_pid_alive(csv: &str, pid: u32, image: Option<&str>) -> Option<bool> {
+pub(crate) fn parse_tasklist_pid_alive(csv: &str, pid: u32, image: Option<&str>) -> Option<bool> {
     if csv.trim().is_empty() {
         return None;
     }
@@ -316,7 +320,7 @@ pub fn parse_tasklist_pid_alive(csv: &str, pid: u32, image: Option<&str>) -> Opt
 }
 
 /// The image name `tasklist` reports for exactly `pid`.
-pub fn parse_tasklist_image(csv: &str, pid: u32) -> Option<String> {
+pub(crate) fn parse_tasklist_image(csv: &str, pid: u32) -> Option<String> {
     tasklist_rows(csv)
         .into_iter()
         .find_map(|(name, row_pid)| (row_pid == pid).then_some(name))
@@ -370,13 +374,13 @@ fn parent_alive(pid: u32, image: Option<&str>) -> Option<bool> {
 /// Debounces parent-liveness polls: the parent counts as gone only after `threshold`
 /// consecutive "gone" answers. An "unknown" answer (the check failed) resets the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParentWatch {
+pub(crate) struct ParentWatch {
     misses: u32,
     threshold: u32,
 }
 
 impl ParentWatch {
-    pub const fn new(threshold: u32) -> Self {
+    pub(crate) const fn new(threshold: u32) -> Self {
         Self {
             misses: 0,
             threshold,
@@ -385,7 +389,7 @@ impl ParentWatch {
 
     /// Feed one poll (`Some(true)` alive, `Some(false)` gone, `None` unknown); `true` once the
     /// parent is confirmed gone.
-    pub fn observe(&mut self, alive: Option<bool>) -> bool {
+    pub(crate) fn observe(&mut self, alive: Option<bool>) -> bool {
         if alive == Some(false) {
             self.misses = self.misses.saturating_add(1);
         } else {
@@ -397,7 +401,7 @@ impl ParentWatch {
 
 /// One watchdog tick, without side effects: the reason to abandon, if any. `reader_gone` is
 /// only called when a stdout probe is due.
-pub fn watchdog_step(
+pub(crate) fn watchdog_step(
     watch: &mut ParentWatch,
     parent: Option<u32>,
     alive: Option<bool>,
@@ -643,9 +647,10 @@ mod tests {
         assert_eq!(reply["id"], 1, "a probed reply line still parses");
         drop(reader);
         // A parallel test's fork can hold a copy of the read end until its `exec`: retry briefly.
-        let broken = (0..100).find_map(|_| match probe(&mut writer) {
-            Err(e) => Some(e.kind()),
-            Ok(()) => {
+        let broken = (0..100).find_map(|_| {
+            if let Err(e) = probe(&mut writer) {
+                Some(e.kind())
+            } else {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 None
             }

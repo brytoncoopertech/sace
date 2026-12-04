@@ -50,8 +50,8 @@ const AGENT: &str = "sace-impacted-tests";
 const STORE_CACHE_CAP: usize = 4096;
 
 /// `sace impacted-tests [path] [--base <ref>] [--suite <name>] [--json] [--run] [--rebuild]`.
-pub(super) async fn entry(home: PathBuf, args: Vec<String>) -> ExitCode {
-    match tokio::task::spawn_blocking(move || run(&home, &args)).await {
+pub(super) async fn entry(args: Vec<String>) -> ExitCode {
+    match tokio::task::spawn_blocking(move || run(&args)).await {
         Ok(Ok(code)) => code,
         Ok(Err(error)) => {
             eprintln!("sace impacted-tests: {error}");
@@ -72,7 +72,7 @@ fn now() -> Instant {
     Instant::now()
 }
 
-fn run(home: &Path, args: &[String]) -> Result<ExitCode> {
+fn run(args: &[String]) -> Result<ExitCode> {
     let options = Options::parse(args, &["json", "run", "rebuild"], &["base", "suite"], 1)?;
     let started = now();
     let start = options
@@ -106,7 +106,7 @@ fn run(home: &Path, args: &[String]) -> Result<ExitCode> {
         None
     } else {
         Some(
-            Graph::load(home, &root, &merge_base, &diff, options.flag("rebuild"))
+            Graph::load(&root, &merge_base, &diff, options.flag("rebuild"))
                 .map_err(|e| e.to_string()),
         )
     };
@@ -255,7 +255,6 @@ struct CacheState {
 
 impl Graph {
     fn load(
-        home: &Path,
         root: &Path,
         merge_base: &str,
         changes: &sace_engine::slice::GitChanges,
@@ -268,7 +267,7 @@ impl Graph {
         if !ignore.is_file() {
             fs::write(&ignore, "*\n")?;
         }
-        let adapters = adapter_specs(home, root)?;
+        let adapters = adapter_specs();
         let signature = adapter_signature(&adapters);
         let state_path = dir.join("impact.json");
         let mut state: CacheState = fs::read(&state_path)
@@ -497,42 +496,25 @@ fn fingerprint(
     Ok(out)
 }
 
-/// Adapters building the cache graph: the Rust sidecar plus the built-in TypeScript and Python
-/// adapters.
-fn adapter_specs(home: &Path, root: &Path) -> Result<Vec<(String, Vec<String>)>> {
-    let rust = rust_adapter(home, root).ok_or(
-        "no Rust adapter found: build it (`cargo build --release --manifest-path \
-         adapters/rs/Cargo.toml`), install it as ~/.sace/bin/sace-adapter-rs, or set \
-         SACE_ADAPTER_RS",
-    )?;
-    Ok(vec![
-        ("rust".to_owned(), vec![rust.to_string_lossy().into_owned()]),
-        ("typescript".to_owned(), vec!["builtin".to_owned()]),
-        ("python".to_owned(), vec!["builtin".to_owned()]),
-    ])
+/// Adapters building the cache graph: the built-in (in-process) Rust, TypeScript and Python
+/// adapters. `SACE_ADAPTER_RS` still selects an external `sace-adapter-rs` sidecar binary.
+fn adapter_specs() -> Vec<(String, Vec<String>)> {
+    let rust = std::env::var_os("SACE_ADAPTER_RS")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .map_or_else(
+            || BUILTIN.to_owned(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+    vec![
+        ("rust".to_owned(), vec![rust]),
+        ("typescript".to_owned(), vec![BUILTIN.to_owned()]),
+        ("python".to_owned(), vec![BUILTIN.to_owned()]),
+    ]
 }
 
-/// `SACE_ADAPTER_RS`, `<sace home>/bin/sace-adapter-rs`, `sace-adapter-rs` on `PATH`, or the
-/// checkout's own release build.
-fn rust_adapter(home: &Path, root: &Path) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        "sace-adapter-rs.exe"
-    } else {
-        "sace-adapter-rs"
-    };
-    std::env::var_os("SACE_ADAPTER_RS")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain([home.join("bin").join(exe)])
-        .chain(sace_host::resolve_program("sace-adapter-rs", None))
-        .chain([root
-            .join("adapters")
-            .join("rs")
-            .join("target")
-            .join("release")
-            .join(exe)])
-        .find(|path| path.is_file())
-}
+/// The `<lang>=builtin` adapter command.
+const BUILTIN: &str = "builtin";
 
 /// The adapter commands plus the size and modification time of each program, so a rebuilt
 /// adapter (whose extraction may differ) invalidates the cached graph.
@@ -541,7 +523,12 @@ fn adapter_signature(adapters: &[(String, Vec<String>)]) -> String {
     let mut out = format!("sace {}", env!("CARGO_PKG_VERSION"));
     for (language, command) in adapters {
         let _ = write!(out, " | {language}={}", command.join(" "));
-        if let Some(meta) = command.first().and_then(|p| fs::metadata(p).ok()) {
+        // A built-in adapter is part of this executable: a rebuilt `sace` invalidates the graph.
+        let program = match command.as_slice() {
+            [only] if only == BUILTIN => std::env::current_exe().ok(),
+            _ => command.first().map(PathBuf::from),
+        };
+        if let Some(meta) = program.and_then(|p| fs::metadata(p).ok()) {
             let mtime = meta
                 .modified()
                 .ok()

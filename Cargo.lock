@@ -2076,6 +2076,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sace-adapter-rs"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sace-adapter-stdio",
+ "sace-engine",
+ "sace-host",
+ "sace-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "sace-adapter-sfc"
 version = "0.1.0"
 dependencies = [
@@ -2219,6 +2235,7 @@ dependencies = [
  "sace-adapter-html",
  "sace-adapter-md",
  "sace-adapter-py",
+ "sace-adapter-rs",
  "sace-adapter-sfc",
  "sace-adapter-sql",
  "sace-adapter-stdio",

@@ -691,6 +691,20 @@ pub struct ValidationHints {
     /// dependents. Adapters may still fail closed to wider validation whenever language-specific
     /// semantics require it.
     pub direct_packages_only: bool,
+    /// True when the caller only REPORTS the result as advisory diagnostics and the finished
+    /// tx is validated again, without this flag, at commit (#281): interactive staging,
+    /// `preview_tx`, `rebase_tx` and multi-step tools. Adapters may then narrow the check to
+    /// what an interactive agent needs (e.g. skip reverse dependents of an edit invisible to
+    /// other packages) instead of running the commit-time check on every keystroke.
+    pub advisory: bool,
+}
+
+impl ValidationHints {
+    /// The hints of an advisory (interactive, re-validated at commit) check.
+    pub const ADVISORY: Self = Self {
+        direct_packages_only: false,
+        advisory: true,
+    };
 }
 
 /// Repository inputs needed in addition to local members and their existing references.
@@ -1194,6 +1208,7 @@ pub(crate) mod test_support {
         for direct_packages_only in [false, true] {
             let hints = super::ValidationHints {
                 direct_packages_only,
+                advisory: direct_packages_only,
             };
             assert!(
                 inner

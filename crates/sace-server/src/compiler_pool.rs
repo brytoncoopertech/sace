@@ -470,6 +470,12 @@ const MAX_TRANSIENT_STORE_RETRIES: u32 = 8;
 
 /// `true` for lock-contention errors of a WAL `SQLite` store that a retry resolves.
 fn is_transient_store_error(e: &StoreError) -> bool {
+    is_sqlite_busy(e)
+}
+
+/// `true` when `e` reports `SQLite` lock contention (`SQLITE_BUSY` / `SQLITE_LOCKED`), which a
+/// retry resolves.
+pub(crate) fn is_sqlite_busy(e: &impl fmt::Display) -> bool {
     let message = e.to_string().to_ascii_lowercase();
     message.contains("database is locked")
         || message.contains("database table is locked")

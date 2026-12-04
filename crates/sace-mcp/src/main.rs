@@ -128,7 +128,7 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
                 continue;
             }
             Some(Wiring::Router(build)) => build(),
-            Some(Wiring::TypeScript | Wiring::Python | Wiring::Sfc) => {
+            Some(Wiring::TypeScript | Wiring::Python | Wiring::Rust | Wiring::Sfc) => {
                 return Err(format!(
                     "--adapter {}=builtin: this built-in adapter is served by `sace-server`; \
                      run it as a sidecar here (supported built-ins: {})",
@@ -154,7 +154,7 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
 }
 
 /// The catalog built-ins this binary constructs itself (the `Router` ones, the Markdown
-/// overlay and the text fallback; TypeScript / Python / SFC need `sace-server`).
+/// overlay and the text fallback; TypeScript / Python / Rust / SFC need `sace-server`).
 fn mcp_builtin_languages() -> String {
     catalog::CATALOG
         .iter()

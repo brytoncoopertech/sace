@@ -6,6 +6,7 @@
 //! `validate_scoped`.
 
 use crate::extract::{parse_single_item, type_name};
+use crate::model::SnapshotExt as _;
 use crate::model::{DepOrderEntry, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::cell::RefCell;
@@ -15,7 +16,7 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ModKey {
+pub(crate) struct ModKey {
     pub krate: String,
     pub path: Vec<String>,
 }
@@ -49,7 +50,7 @@ impl ModKey {
 }
 
 #[derive(Debug, Clone)]
-pub struct ItemRef {
+pub(crate) struct ItemRef {
     pub sym: String,
     pub kind: String,
     pub namespace: String,
@@ -111,7 +112,7 @@ fn is_type_kind(kind: &str) -> bool {
     )
 }
 
-pub fn base_name(display: &str) -> &str {
+pub(crate) fn base_name(display: &str) -> &str {
     display
         .rsplit_once('#')
         .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
@@ -120,7 +121,7 @@ pub fn base_name(display: &str) -> &str {
 
 /// Module key of a `.rs` file from its repo-relative path. `tests/`, `examples/` and `benches/`
 /// targets are recognised at any depth (`crates/x/tests/api.rs`), not only at the repo root.
-pub fn module_key_for_path(path_meta: &str) -> ModKey {
+pub(crate) fn module_key_for_path(path_meta: &str) -> ModKey {
     let comps: Vec<&str> = path_meta.split('/').collect();
     let (krate, rest): (String, Vec<&str>) =
         if let Some(i) = comps.iter().rposition(|c| *c == "src") {
@@ -153,7 +154,7 @@ pub fn module_key_for_path(path_meta: &str) -> ModKey {
         } else {
             (String::new(), comps)
         };
-    let mut path: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+    let mut path: Vec<String> = rest.iter().map(ToString::to_string).collect();
     if let Some(last) = path.pop() {
         let is_root = path.is_empty() && (last == "lib.rs" || last == "main.rs");
         if !is_root && last != "mod.rs" {
@@ -164,7 +165,7 @@ pub fn module_key_for_path(path_meta: &str) -> ModKey {
 }
 
 /// Flatten a `use` tree into `(alias, path)` pairs and glob prefixes.
-pub fn flatten_use(
+pub(crate) fn flatten_use(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     out: &mut Vec<(String, Vec<String>)>,
@@ -215,7 +216,7 @@ struct WorkspaceCrates {
 }
 
 impl WorkspaceCrates {
-    fn load(snap: &Snapshot, root: &Path, state: &mut crate::check::CheckState) -> Option<Self> {
+    fn load(snap: &Snapshot, root: &Path, state: &mut crate::check::MetaCache) -> Option<Self> {
         let root = root.canonicalize().ok()?;
         let parents: BTreeSet<_> = snap
             .containers
@@ -397,7 +398,7 @@ fn absolute_prefix(absolute: bool) -> Vec<String> {
     }
 }
 
-pub struct CrateIndex {
+pub(crate) struct CrateIndex {
     mods: BTreeMap<ModKey, ModInfo>,
     ctr_mod: BTreeMap<String, ModKey>,
     impls_of: BTreeMap<String, BTreeSet<String>>,
@@ -421,21 +422,21 @@ impl CrateIndex {
     /// `(module, name)`: symbols are grouped by container once, glob targets are resolved once
     /// per module, and no lookup visits a module twice.
     #[cfg(test)]
-    pub fn build(snap: &Snapshot) -> Self {
+    pub(crate) fn build(snap: &Snapshot) -> Self {
         Self::build_in(snap, None)
     }
 
     /// Build the name index for an import, including workspace dependencies when present.
     #[cfg(test)]
-    pub fn build_in(snap: &Snapshot, root: Option<&Path>) -> Self {
-        Self::build_cached(snap, root, &mut crate::check::CheckState::default())
+    pub(crate) fn build_in(snap: &Snapshot, root: Option<&Path>) -> Self {
+        Self::build_cached(snap, root, &mut crate::check::MetaCache::default())
     }
 
     /// Reuse the adapter's Cargo metadata cache when re-analyzing edited symbols.
-    pub fn build_cached(
+    pub(crate) fn build_cached(
         snap: &Snapshot,
         root: Option<&Path>,
-        state: &mut crate::check::CheckState,
+        state: &mut crate::check::MetaCache,
     ) -> Self {
         let workspace = root.and_then(|root| WorkspaceCrates::load(snap, root, state));
         let mut idx = CrateIndex {
@@ -487,7 +488,7 @@ impl CrateIndex {
                     continue;
                 }
                 if let Some(p) = path_attr(&m.attrs) {
-                    let dir = c.path_meta.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let dir = c.path_meta.rsplit_once('/').map_or("", |(d, _)| d);
                     let target = normalize_rel(&if dir.is_empty() {
                         p
                     } else {
@@ -843,14 +844,14 @@ impl CrateIndex {
         self.resolve(from, segs, pref, &mut Guard::default())
     }
 
-    fn ctr_of_sym<'a>(&'a self, snap: &'a Snapshot, sym: &str) -> Option<&'a str> {
+    fn ctr_of_sym<'a>(snap: &'a Snapshot, sym: &str) -> Option<&'a str> {
         snap.symbols.get(sym).map(|s| s.container_id.as_str())
     }
 
     /// Ordered dependency containers: parent module, declared child modules (both
     /// `side_effect_only`, so any closure slice pulls in the whole crate for `cargo check`), then
     /// containers of resolved `use` targets.
-    pub fn dep_order(&self, snap: &Snapshot, container_id: &str) -> Vec<DepOrderEntry> {
+    pub(crate) fn dep_order(&self, snap: &Snapshot, container_id: &str) -> Vec<DepOrderEntry> {
         let mut out: Vec<DepOrderEntry> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         seen.insert(container_id.to_string());
@@ -887,7 +888,7 @@ impl CrateIndex {
                     }
                 }
                 Some((Res::Item(it), _)) => {
-                    if let Some(c) = self.ctr_of_sym(snap, &it.sym) {
+                    if let Some(c) = Self::ctr_of_sym(snap, &it.sym) {
                         let c = c.to_string();
                         push(&c, false, &mut out);
                     }
@@ -924,7 +925,7 @@ impl CrateIndex {
     }
 
     /// Resolved outgoing edges of one symbol body.
-    pub fn refs_for(&self, sv: &SymbolVersion) -> (Vec<DependencyEdge>, BTreeSet<String>) {
+    pub(crate) fn refs_for(&self, sv: &SymbolVersion) -> (Vec<DependencyEdge>, BTreeSet<String>) {
         let Some(key) = self.ctr_mod.get(&sv.container_id) else {
             return (Vec::new(), BTreeSet::new());
         };
@@ -979,7 +980,7 @@ fn is_inline_mod(body: &str) -> bool {
     false
 }
 
-pub fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
+pub(crate) fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     attrs.iter().find_map(|a| {
         if !a.path().is_ident("path") {
             return None;
@@ -994,7 +995,7 @@ pub fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
     })
 }
 
-pub fn normalize_rel(p: &str) -> String {
+pub(crate) fn normalize_rel(p: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for c in p.split('/') {
         match c {
@@ -1159,9 +1160,8 @@ impl RefVisitor<'_> {
             Ctx::Implements if it.kind == "trait" => EdgeKind::Implements,
             Ctx::Implements | Ctx::Type => EdgeKind::TypeRef,
             Ctx::Call => EdgeKind::Calls,
-            Ctx::Macro => EdgeKind::References,
             Ctx::Value if is_type_kind(&it.kind) => EdgeKind::TypeRef,
-            Ctx::Value => EdgeKind::References,
+            Ctx::Macro | Ctx::Value => EdgeKind::References,
         };
         self.add(&it.sym, kind);
     }
@@ -1365,7 +1365,7 @@ impl<'ast> Visit<'ast> for RefVisitor<'_> {
 
 /// Live symbols that may be invalidated when `target`'s face changes: every symbol with a
 /// resolved edge to it, plus structural children.
-pub fn impacted(snap: &Snapshot, target: &str) -> BTreeSet<String> {
+pub(crate) fn impacted(snap: &Snapshot, target: &str) -> BTreeSet<String> {
     snap.symbols
         .values()
         .filter(|sv| sv.alive && sv.symbol_id != target)
@@ -1380,7 +1380,7 @@ pub fn impacted(snap: &Snapshot, target: &str) -> BTreeSet<String> {
 }
 
 /// `display_name` of impl / item `body` re-derived, for the name consistency check.
-pub fn body_display_base(item: &Item) -> Option<String> {
+pub(crate) fn body_display_base(item: &Item) -> Option<String> {
     Some(match item {
         Item::Fn(f) => f.sig.ident.to_string(),
         Item::Struct(s) => s.ident.to_string(),
@@ -1399,7 +1399,7 @@ pub fn body_display_base(item: &Item) -> Option<String> {
 }
 
 #[allow(dead_code)]
-pub fn self_type_name(i: &syn::ItemImpl) -> String {
+pub(crate) fn self_type_name(i: &syn::ItemImpl) -> String {
     type_name(&i.self_ty)
 }
 
@@ -1410,7 +1410,7 @@ fn aux_package(krate: &str) -> Option<String> {
     let i = comps
         .iter()
         .rposition(|c| matches!(*c, "tests" | "examples" | "benches" | "src"))?;
-    if comps[i] == "src" && !matches!(comps.get(i + 1), Some(&"bin") | Some(&"main.rs")) {
+    if comps[i] == "src" && !matches!(comps.get(i + 1), Some(&"bin" | &"main.rs")) {
         return None;
     }
     Some(comps[..i].join("/"))
@@ -1435,7 +1435,7 @@ fn lib_crate_name(pkg: &str, root: Option<&Path>) -> Option<String> {
 }
 
 /// `[lib] name`, else `[package] name`, of a `Cargo.toml` (a line scan; no TOML dependency).
-pub fn manifest_lib_name(toml: &str) -> Option<String> {
+pub(crate) fn manifest_lib_name(toml: &str) -> Option<String> {
     let mut section = String::new();
     let (mut package, mut lib) = (None, None);
     for line in toml.lines() {
@@ -1467,6 +1467,7 @@ pub fn manifest_lib_name(toml: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::import::build_snapshot;
+    use std::fmt::Write as _;
 
     fn files(list: &[(String, String)]) -> Snapshot {
         build_snapshot(list)
@@ -1617,16 +1618,18 @@ mod tests {
         const N: usize = 15;
         let mut list = vec![(
             "src/lib.rs".to_string(),
-            (0..N)
-                .map(|i| format!("pub mod m{i};\n"))
-                .collect::<String>()
-                + "pub mod user;\n",
+            (0..N).fold(String::new(), |mut lib, i| {
+                _ = writeln!(lib, "pub mod m{i};");
+                lib
+            }) + "pub mod user;\n",
         )];
         for i in 0..N {
-            let globs: String = (0..N)
+            let globs = (0..N)
                 .filter(|j| *j != i)
-                .map(|j| format!("pub use super::m{j}::*;\n"))
-                .collect();
+                .fold(String::new(), |mut globs, j| {
+                    _ = writeln!(globs, "pub use super::m{j}::*;");
+                    globs
+                });
             list.push((
                 format!("src/m{i}.rs"),
                 format!("{globs}\npub fn f{i}() {{}}\n"),
@@ -1634,10 +1637,10 @@ mod tests {
         }
         let mut body = String::from("use crate::m0::*;\n\npub fn user() {\n");
         for i in 0..N {
-            body.push_str(&format!("    f{i}();\n"));
+            _ = writeln!(body, "    f{i}();");
         }
         for k in 0..20 {
-            body.push_str(&format!("    missing_{k}();\n    let _ = String::new();\n"));
+            _ = writeln!(body, "    missing_{k}();\n    let _ = String::new();");
         }
         body.push_str("}\n");
         list.push(("src/user.rs".into(), body));
@@ -1742,7 +1745,7 @@ mod tests {
     fn synthetic_crate(n: usize) -> Snapshot {
         let mut lib = String::from("pub mod prelude;\n");
         for i in 0..n {
-            lib.push_str(&format!("pub mod m{i};\n"));
+            _ = writeln!(lib, "pub mod m{i};");
         }
         let mut list = vec![
             ("src/lib.rs".to_string(), lib),
@@ -2048,7 +2051,7 @@ struct ReceiverBindings {
 struct IndirectReceiverBindings(BTreeSet<String>);
 
 impl<'ast> Visit<'ast> for IndirectReceiverBindings {
-    fn visit_item(&mut self, _: &'ast syn::Item) {}
+    fn visit_item(&mut self, _: &'ast Item) {}
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
         self.0.insert(pat.ident.to_string());

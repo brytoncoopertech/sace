@@ -408,7 +408,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let tool = op.tool(container, &args, tx_id.is_some());
         if tool == "plan_move_containers" {
             // The dry-run tool has no `dry_run` field: it is implied by the routing above.
+            // Nor `validate`: a plan stages nothing to check.
             args.remove("dry_run");
+            args.remove("validate");
         }
         if op == Op::Branch {
             match args.remove("action").as_ref().and_then(Value::as_str) {

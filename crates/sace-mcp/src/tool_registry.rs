@@ -227,7 +227,11 @@ impl McpTool {
                 | Self::ListUnresolved
                 | Self::ListBranches => (Read, FastAst, false, PooledOrTxDetached, false),
                 Self::DiffRefs => (Read, FastAst, false, PooledRead, false),
-                Self::DiffTx => (Commit, FastAst, false, TxDetached, false),
+                // A plan is a pure dry run over a detached tx copy (#281): never under the
+                // runtime lock, however long a large workspace takes to plan.
+                Self::DiffTx | Self::PlanMoveContainers => {
+                    (Commit, FastAst, false, TxDetached, false)
+                }
                 Self::WriteSymbol
                 | Self::WriteFile
                 | Self::ReplaceInSymbol
@@ -246,11 +250,9 @@ impl McpTool {
                 Self::PreviewTx => (Commit, CompileOnTx, false, Dedicated, false),
                 Self::BeginTx => (Commit, FastAst, false, Dedicated, false),
                 // `merge_branches` builds its mandatory policy context itself (issue #212).
-                Self::Abort
-                | Self::CreateBranch
-                | Self::DeleteBranch
-                | Self::MergeBranches
-                | Self::PlanMoveContainers => (Commit, FastAst, false, Locked, false),
+                Self::Abort | Self::CreateBranch | Self::DeleteBranch | Self::MergeBranches => {
+                    (Commit, FastAst, false, Locked, false)
+                }
                 Self::ApplyEdits | Self::TestStatus | Self::ExportPr => {
                     (Commit, FastAst, false, Dedicated, false)
                 }
@@ -324,6 +326,15 @@ mod tests {
         assert!(d.requires_repo_policy);
         assert_eq!(d.off_lock_mode, OffLockMode::TxDetached);
         assert!(d.tx_detached_stage() && !d.tx_detached_read() && !d.pooled_read());
+    }
+
+    /// #281: a move plan is a pure dry run, served off the runtime lock on a detached tx copy.
+    #[test]
+    fn plan_move_containers_is_a_detached_tx_read() {
+        let d = McpTool::PlanMoveContainers.descriptor();
+        assert_eq!(d.off_lock_mode, OffLockMode::TxDetached);
+        assert!(d.tx_detached_read() && !d.tx_detached_stage() && !d.pooled_read());
+        assert!(!d.requires_repo_policy);
     }
 
     #[test]

@@ -38,6 +38,7 @@ sace-adapter-sql.workspace = true
 sace-adapter-text.workspace = true
 sace-adapter-hcl.workspace = true
 sace-adapter-py.workspace = true
+sace-adapter-rs.workspace = true
 sace-adapter-sfc.workspace = true
 sace-adapter-stdio.workspace = true
 sace-adapter-ts.workspace = true

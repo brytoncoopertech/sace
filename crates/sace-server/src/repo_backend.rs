@@ -2830,10 +2830,11 @@ impl IdempotencyLog for RepoHandle {
     }
 
     fn finish(&self, agent_id: &str, key: &str, fingerprint: &str, reply: &Value) {
-        if let Err(e) =
+        let reply = reply.to_string();
+        if let Err(e) = retry_busy(|| {
             self.tx_store()
-                .store_idempotency(agent_id, key, fingerprint, 200, &reply.to_string())
-        {
+                .store_idempotency(agent_id, key, fingerprint, 200, &reply)
+        }) {
             // The reservation stays pending: retries answer "in flight", never re-execute.
             eprintln!(
                 "sace-server: repo `{}`: recording an idempotent reply failed: {e}",
@@ -2843,11 +2844,78 @@ impl IdempotencyLog for RepoHandle {
     }
 
     fn abandon(&self, agent_id: &str, key: &str, fingerprint: &str) {
-        // Best effort: a leaked reservation only answers "in flight" until the prune.
-        let _ = self
-            .tx_store()
-            .store()
-            .release_idempotency(agent_id, key, fingerprint);
+        if let Err(e) = retry_busy(|| {
+            self.tx_store()
+                .store()
+                .release_idempotency(agent_id, key, fingerprint)
+        }) {
+            // A leaked reservation answers "in flight" until the prune.
+            eprintln!(
+                "sace-server: repo `{}`: releasing an idempotency reservation failed: {e}",
+                self.repo_id()
+            );
+        }
+    }
+}
+
+/// Attempts of an idempotency-log settlement that keeps hitting `SQLITE_BUSY` (#284).
+const IDEMPOTENCY_SETTLE_ATTEMPTS: u32 = 6;
+
+/// Run `op`, retrying a transient `SQLITE_BUSY` with a short bounded backoff (10..160 ms, about
+/// 0.3 s in all; #284): a briefly busy WAL must not leave a key `InFlight` (a 409 for every
+/// retry) until the retention prune. Any other error, or the last attempt's, is returned.
+fn retry_busy<T, E: std::fmt::Display>(mut op: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Err(e)
+                if attempt < IDEMPOTENCY_SETTLE_ATTEMPTS
+                    && crate::compiler_pool::is_sqlite_busy(&e) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+#[cfg(test)]
+mod settle_retry_tests {
+    use super::{IDEMPOTENCY_SETTLE_ATTEMPTS, retry_busy};
+    use std::cell::Cell;
+
+    /// #284: a settlement that hits `SQLITE_BUSY` is retried until it lands (bounded); any
+    /// other error is returned at once.
+    #[test]
+    fn settlement_retries_sqlite_busy_then_lands_and_stays_bounded() {
+        let calls = Cell::new(0);
+        let landed = retry_busy(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err("backend: database is locked")
+            } else {
+                Ok("recorded")
+            }
+        });
+        assert_eq!(landed, Ok("recorded"));
+        assert_eq!(calls.get(), 3, "two busy attempts, then it lands");
+
+        calls.set(0);
+        let busy: Result<(), _> = retry_busy(|| {
+            calls.set(calls.get() + 1);
+            Err("database is busy")
+        });
+        assert!(busy.is_err());
+        assert_eq!(calls.get(), IDEMPOTENCY_SETTLE_ATTEMPTS, "bounded");
+
+        calls.set(0);
+        let fatal: Result<(), _> = retry_busy(|| {
+            calls.set(calls.get() + 1);
+            Err("no such table: idempotency_keys")
+        });
+        assert!(fatal.is_err());
+        assert_eq!(calls.get(), 1, "a non-transient error is never retried");
     }
 }
 
@@ -4901,6 +4969,15 @@ mod read_pool_tests {
                 };
                 Ok((symbol.refs.clone(), contract))
             }
+            /// Held like a slow Rust plan over a huge workspace (#281); plans nothing.
+            fn plan_move_containers(
+                &self,
+                _snapshot: &Snapshot,
+                _moves: &[sace_engine::ContainerMoveRequest],
+            ) -> Result<sace_engine::MovePlan, String> {
+                self.hold("plan_move_containers");
+                Ok(sace_engine::MovePlan::default())
+            }
             /// One whole-file symbol per path, so `write_file` stages on the detached path.
             fn import_files(
                 &self,
@@ -5154,6 +5231,60 @@ mod read_pool_tests {
                 ),
             );
             assert_eq!(theirs["result"]["symbol"]["body"], json!("fn alpha() {}"));
+            assert_eq!(g.h.mcp().open_tx_count(), 2);
+        }
+
+        /// #281: a slow `plan_move_containers` (a dry run over a 44-crate workspace) ran under
+        /// the runtime lock and stalled every other agent's `head` / `begin_tx` / reads for its
+        /// whole duration. It now runs on a detached tx copy, off the lock.
+        #[test]
+        fn a_slow_plan_move_containers_never_blocks_head_begin_or_reads() {
+            let g = Gated::open("plan-move-unblocked", CompilerPoolConfig::default());
+            let _ctx = g.rt.enter();
+            let tx_a = g.begin("agent-a");
+            let tx_b = g.begin("agent-b");
+            std::thread::scope(|scope| {
+                let planned = g.spawn_call(
+                    scope,
+                    "agent-a",
+                    "plan_move_containers",
+                    json!({ "tx_id": tx_a, "moves": [{ "from_path": "src/a.test", "to_path": "src/moved/a.test" }] }),
+                );
+                let (_, method) = g.next_entered();
+                assert_eq!(method, "plan_move_containers");
+
+                ok_response("head", &g.unblocked("agent-b", "head", &json!({})));
+                let begun = g.unblocked("agent-b", "begin_tx", &json!({}));
+                let tx_c = ok_response("begin_tx", &begun)["result"]["tx_id"]
+                    .as_u64()
+                    .unwrap();
+                let read = g.unblocked(
+                    "agent-b",
+                    "read_container",
+                    &json!({ "container_id": "ctr_a" }),
+                );
+                ok_response("read_container", &read);
+                let read = g.unblocked(
+                    "agent-b",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
+                );
+                ok_response("read_symbol", &read);
+                ok_response(
+                    "abort",
+                    &g.unblocked("agent-b", "abort", &json!({ "tx_id": tx_c })),
+                );
+                assert!(
+                    planned.try_recv().is_err(),
+                    "the plan finished before the gate opened"
+                );
+
+                g.gate.release();
+                let reply = planned.recv_timeout(PATIENCE).unwrap();
+                let plan = ok_response("plan_move_containers", &reply);
+                assert_eq!(plan["result"]["dry_run"], json!(true));
+            });
+            // The dry run staged nothing and left both txs open.
             assert_eq!(g.h.mcp().open_tx_count(), 2);
         }
 

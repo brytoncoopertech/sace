@@ -22,12 +22,16 @@ use sace_model::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Toy language: bodies are opaque text; `plan_move_containers` renames the container and
 /// rewrites the one caller `b/User.toy`. A `to_path` containing `bad` plans a rewrite of a
 /// symbol that does not exist (AFTER the rename), so staging fails half-way.
 struct Toy {
     move_supported: bool,
+    /// Every `validate_scoped` call (#281: a move must not run one per staged step).
+    validations: Arc<AtomicUsize>,
 }
 
 impl LanguageAdapter for Toy {
@@ -55,6 +59,7 @@ impl LanguageAdapter for Toy {
         BTreeSet::new()
     }
     fn validate_scoped(&self, _: &Snapshot, _: &BTreeSet<SymbolId>) -> Result<(), Vec<Diagnostic>> {
+        self.validations.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn project_container(
@@ -172,12 +177,20 @@ struct Harness {
     server: McpServer,
     store: MemoryStore,
     adapter: MarkdownOverlay,
+    validations: Arc<AtomicUsize>,
 }
 
 impl Harness {
     fn new(move_supported: bool) -> Self {
+        let validations = Arc::new(AtomicUsize::new(0));
         let mut router = RouterAdapter::new();
-        router.register("toy", Box::new(Toy { move_supported }));
+        router.register(
+            "toy",
+            Box::new(Toy {
+                move_supported,
+                validations: Arc::clone(&validations),
+            }),
+        );
         let mut snapshot = root();
         snapshot.containers.insert(
             "docs".into(),
@@ -188,6 +201,7 @@ impl Harness {
             server: McpServer::new(3, 64),
             store: MemoryStore::init_with_root(snapshot, "main").0,
             adapter: MarkdownOverlay::new(Box::new(router), MarkdownAdapter::new()),
+            validations,
         }
     }
 
@@ -306,6 +320,44 @@ fn move_containers_stages_the_whole_plan_atomically_and_commits() {
     assert!(
         !snap.containers.values().any(|c| c.path_meta == "c/bad.toy"),
         "rolled-back create never lands"
+    );
+}
+
+/// #281: staging a move never runs the adapter's (compiler-backed) check per staged step;
+/// `validate: true` checks the finished move exactly once, and `commit` always checks it.
+#[test]
+fn move_containers_defers_validation_unless_asked() {
+    let mut h = Harness::new(true);
+    let tx = h.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let staged = h.ok(
+        "move_containers",
+        json!({ "tx_id": tx, "moves": moves("c/Foo.toy") }),
+    );
+    assert_eq!(staged["validated"], json!(false));
+    assert_eq!(staged["advisory_diagnostics"], json!([]));
+    assert_eq!(
+        h.validations.load(Ordering::SeqCst),
+        0,
+        "no per-step validate_scoped while staging a move"
+    );
+
+    let (ok, err) = h.tool(
+        "move_containers",
+        json!({ "tx_id": tx, "moves": moves("c/Foo.toy"), "validate": "yes" }),
+    );
+    assert!(!ok && err.to_string().contains("validate"), "{err}");
+
+    let tx2 = h.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let checked = h.ok(
+        "move_containers",
+        json!({ "tx_id": tx2, "moves": moves("d/Foo.toy"), "validate": true }),
+    );
+    assert_eq!(checked["validated"], json!(true));
+    assert_eq!(checked["advisory_diagnostics"], json!([]));
+    assert_eq!(
+        h.validations.load(Ordering::SeqCst),
+        1,
+        "validate: true checks the finished move once"
     );
 }
 

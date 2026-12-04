@@ -564,6 +564,7 @@ impl RepoRegistry {
                     false,
                     &[],
                     None,
+                    None,
                     &layout,
                 )?;
                 let root = import_root.to_string_lossy();
@@ -1971,7 +1972,7 @@ pub fn spawn_adapters_with_layout(
     repo_root: Option<&Path>,
     layout: &RepoLayout,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
-    spawn_adapters_with_env(adapters, repo_root, false, &[], None, layout)
+    spawn_adapters_with_env(adapters, repo_root, false, &[], None, None, layout)
 }
 
 /// Refuse an import whose `sace.toml` names paths the imported snapshot lacks, or that no
@@ -2092,9 +2093,11 @@ pub fn adapter_cache_root(data_dir: &Path, repo_id: &str) -> Option<PathBuf> {
     Some(std::path::absolute(&root).unwrap_or(root))
 }
 
-/// Spawn the router of slot `slot`. With `cache_root` and at least one stdio sidecar, that
-/// slot's private scratch / target dirs ([`adapter_slot_dirs`]) are created and handed to its
-/// sidecars as `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`.
+/// Spawn the router of slot `slot`. With `cache_root` and at least one stdio sidecar or
+/// in-process Rust adapter, that slot's private scratch / target dirs ([`adapter_slot_dirs`])
+/// are created and handed to its sidecars as `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR` and
+/// to its `rust=builtin` adapter directly, so the guard, the fast lane and every compiler
+/// worker keep isolated Cargo mirrors and target dirs.
 fn spawn_slot_router(
     adapters: &[AdapterSpec],
     repo_root: Option<&Path>,
@@ -2103,11 +2106,16 @@ fn spawn_slot_router(
     workers: &mut AdapterWorkers,
     layout: &RepoLayout,
 ) -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
-    let has_sidecar = adapters
-        .iter()
-        .any(|(_, command)| !is_builtin_adapter(command));
+    let needs_slot_dirs = adapters.iter().any(|(language, command)| {
+        !is_builtin_adapter(command)
+            || matches!(
+                adapter_catalog::builtin_wiring(language),
+                Some(Wiring::Rust)
+            )
+    });
     let mut env: Vec<(String, String)> = Vec::new();
-    if let Some(root) = cache_root.filter(|_| has_sidecar) {
+    let mut slot_dirs = None;
+    if let Some(root) = cache_root.filter(|_| needs_slot_dirs) {
         let (scratch, target) = adapter_slot_dirs(root, slot);
         for dir in [&scratch, &target] {
             fs::create_dir_all(dir).map_err(|source| RegistryError::Io {
@@ -2123,6 +2131,7 @@ fn spawn_slot_router(
             "SACE_RS_TARGET_DIR".to_owned(),
             target.to_string_lossy().into_owned(),
         ));
+        slot_dirs = Some((scratch, target));
     }
     Ok(Arc::from(spawn_adapters_with_env(
         adapters,
@@ -2130,6 +2139,7 @@ fn spawn_slot_router(
         false,
         &env,
         Some((slot, workers)),
+        slot_dirs.as_ref(),
         layout,
     )?))
 }
@@ -2176,6 +2186,7 @@ pub(crate) fn spawn_adapters_checked(
         probe,
         &[],
         None,
+        None,
         &RepoLayout::default(),
     )
 }
@@ -2191,13 +2202,15 @@ pub fn probe_adapters(
 }
 
 /// [`spawn_adapters_checked`] whose stdio sidecars additionally receive `extra_env` (e.g. a
-/// router slot's private `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`).
+/// router slot's private `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`) and whose in-process
+/// Rust adapter uses `slot_dirs` (that slot's private `(scratch, target)` pair).
 fn spawn_adapters_with_env(
     adapters: &[(String, Vec<String>)],
     repo_root: Option<&Path>,
     probe: bool,
     extra_env: &[(String, String)],
     mut live_slot: Option<(&str, &mut AdapterWorkers)>,
+    slot_dirs: Option<&(PathBuf, PathBuf)>,
     layout: &RepoLayout,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     let mut owned_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 1);
@@ -2275,6 +2288,15 @@ fn spawn_adapters_with_env(
                     router.register(
                         language.clone(),
                         Box::new(sace_adapter_py::PyAdapter::new()),
+                    );
+                }
+                Some(Wiring::Rust) => {
+                    let (scratch, target) = slot_dirs.cloned().unzip();
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_rs::RustAdapter::new(
+                            repo_root, scratch, target,
+                        )),
                     );
                 }
                 // `text=builtin` was dispatched above (it is the router's fallback).
@@ -3773,6 +3795,7 @@ mod catalog_consistency_tests {
                 "sfc",
                 "python",
                 "typescript",
+                "rust",
             ]),
         );
         for language in builtins {
@@ -3790,7 +3813,7 @@ mod catalog_consistency_tests {
     #[test]
     fn non_builtin_languages_are_refused_with_the_catalog_list() {
         let supported = adapter_catalog::builtin_languages_list();
-        for language in ["rust", "lean", "quint", "go", "lua"] {
+        for language in ["lean", "quint", "go", "lua"] {
             let raw = format!("{language}={BUILTIN_ADAPTER}");
             let err = crate::promote::parse_adapter_spec(&raw).unwrap_err();
             assert!(err.to_string().contains(&supported), "{err}");

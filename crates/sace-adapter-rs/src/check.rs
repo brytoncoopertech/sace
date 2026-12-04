@@ -1,5 +1,5 @@
 //! `validate_scoped`: fast `syn` checks, then a real type check of the crate with the overlay
-//! projected in. Every error is mapped back to `symbol_id:line` via the SymbolMap; anything
+//! projected in. Every error is mapped back to `symbol_id:line` via the `SymbolMap`; anything
 //! unexpected fails closed with a diagnostic.
 //!
 //! Engines (`SACE_RS_ENGINE`, or a per-request `engine` param):
@@ -15,6 +15,7 @@
 
 use crate::extract::{parse_single_item, surface_for};
 use crate::import;
+use crate::model::SnapshotExt as _;
 use crate::model::{Diagnostic, Snapshot, sha256_hex};
 use crate::project::{Projection, locate, project_with};
 use crate::ra_daemon::{self, RaConfig, RaDaemon, RaError};
@@ -22,13 +23,15 @@ use crate::resolve::{base_name, body_display_base, module_key_for_path, normaliz
 use crate::rustc_direct::{self, FlagCache};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const ADAPTER_SYM: &str = "__adapter__";
-pub const CRATE_SYM: &str = "__crate__";
+pub(crate) const ADAPTER_SYM: &str = "__adapter__";
+pub(crate) const CRATE_SYM: &str = "__crate__";
 
 /// The one place this sidecar reads a clock: timeouts and reported latencies only (never
 /// snapshot, hash or verdict state).
@@ -36,7 +39,7 @@ pub const CRATE_SYM: &str = "__crate__";
     clippy::disallowed_methods,
     reason = "sidecar timeouts and latency reporting; no deterministic engine state"
 )]
-pub fn monotonic_now() -> Instant {
+pub(crate) fn monotonic_now() -> Instant {
     Instant::now()
 }
 
@@ -44,12 +47,63 @@ pub fn monotonic_now() -> Instant {
     clippy::disallowed_methods,
     reason = "mtime bump that forces cargo to re-run rustc for a capture"
 )]
-fn wall_now() -> std::time::SystemTime {
-    std::time::SystemTime::now()
+fn wall_now() -> SystemTime {
+    SystemTime::now()
+}
+
+/// Start of the latest `cargo check` over any mirror in this process, in nanoseconds since the
+/// Unix epoch (#284). Cargo stamps a unit's dep-info with its build start and re-runs rustc only
+/// for sources strictly newer than that, so a changed mirror file must land past it.
+static LAST_MIRROR_MTIME: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Raise [`LAST_MIRROR_MTIME`] to now: a `cargo check` is about to start.
+fn note_cargo_start() {
+    LAST_MIRROR_MTIME.fetch_max(epoch_nanos(wall_now()), Ordering::Relaxed);
+}
+
+/// Set `path`'s mtime (write handle first; a read-only mirror file still has an owner handle).
+fn set_mtime(path: &Path, time: SystemTime) -> bool {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .or_else(|_| fs::File::open(path))
+        .and_then(|file| file.set_modified(time))
+        .is_ok()
+}
+
+/// Make the changed (rewritten or touched) mirror file `path` look changed to cargo (#284): its
+/// mtime must end strictly past its `previous` mtime and the [`LAST_MIRROR_MTIME`] watermark.
+/// A filesystem with 1-2 s mtime granularity, a same-second rewrite or a clock step can leave it
+/// at or before either, and cargo would then replay a stale verdict for new content: it is then
+/// bumped to the next whole second past the later of the two. Unchanged files are never passed.
+fn ensure_mtime_advanced(path: &Path, previous: Option<SystemTime>) {
+    let watermark = UNIX_EPOCH + Duration::from_nanos(LAST_MIRROR_MTIME.load(Ordering::Relaxed));
+    advance_mtime_past(path, previous, watermark);
+}
+
+/// [`ensure_mtime_advanced`] against an explicit `watermark`.
+fn advance_mtime_past(path: &Path, previous: Option<SystemTime>, watermark: SystemTime) {
+    let Ok(current) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return;
+    };
+    let floor = previous.map_or(watermark, |previous| previous.max(watermark));
+    if current > floor {
+        return;
+    }
+    let seconds = floor.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    set_mtime(
+        path,
+        UNIX_EPOCH + Duration::from_secs(seconds.saturating_add(1)),
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
+pub(crate) enum Engine {
     Auto,
     Rustc,
     Ra,
@@ -58,7 +112,7 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Some(Engine::Auto),
             "rustc" => Some(Engine::Rustc),
@@ -70,7 +124,7 @@ impl Engine {
     }
 
     /// Per-request `engine` param, else `SACE_RS_ENGINE`, else `auto`.
-    pub fn select(param: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn select(param: Option<&str>) -> Result<Self, String> {
         let raw = match param {
             Some(p) => p.to_string(),
             None => std::env::var("SACE_RS_ENGINE").unwrap_or_default(),
@@ -80,7 +134,7 @@ impl Engine {
         })
     }
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Engine::Auto => "auto",
             Engine::Rustc => "rustc",
@@ -93,7 +147,7 @@ impl Engine {
 
 /// Everything `validate_scoped` reports besides the diagnostics themselves.
 #[derive(Debug)]
-pub struct Validation {
+pub(crate) struct Validation {
     pub diagnostics: Vec<Diagnostic>,
     pub engine: Engine,
     /// What actually produced the verdict: `syn`, `cargo`, `cargo-capture`, `rustc-direct`, `ra`,
@@ -145,7 +199,7 @@ impl Validation {
         }
     }
 
-    pub fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "diagnostics": self.diagnostics,
             "engine": self.engine.name(),
@@ -178,15 +232,17 @@ struct RaSlot {
 }
 
 #[derive(Default)]
-pub struct CheckState {
-    /// Import roots seen by this process (canonical), most recent last.
-    pub roots: Vec<PathBuf>,
-    /// `cargo metadata` per manifest dir, keyed by the [`membership_key`] of its manifests.
-    meta_cache: BTreeMap<PathBuf, (String, Value)>,
-    /// Package dir -> (its Cargo workspace root (canonical), [`membership_key`] at the time),
-    /// learned from `cargo metadata`: one metadata call answers every member of that workspace,
-    /// and an edited `members` / `exclude` (or a new outer `[workspace]`) invalidates the entry.
-    ws_of: BTreeMap<PathBuf, (PathBuf, String)>,
+pub(crate) struct CheckState {
+    /// Import roots and the `cargo metadata` cache of the `cargo check` side. The AST side
+    /// (import, analysis, move planning) keeps its OWN [`MetaCache`], so it never waits on this
+    /// state (and on a running `cargo check`).
+    pub(crate) meta: MetaCache,
+    /// Explicit scratch root of this adapter instance (a registry slot's private dir), else
+    /// `SACE_RS_SCRATCH_DIR`, else a per-process temp dir.
+    pub(crate) scratch_dir: Option<PathBuf>,
+    /// Explicit Cargo target root of this adapter instance, else `SACE_RS_TARGET_DIR`, else a
+    /// shared temp dir.
+    pub(crate) target_dir: Option<PathBuf>,
     /// `container_id` -> `path_meta` of every Rust container seen, so a container deleted from
     /// a later snapshot (`delete_container`) can still be routed and removed from the mirror.
     ctr_paths: BTreeMap<String, String>,
@@ -215,7 +271,7 @@ pub struct CheckState {
 impl std::fmt::Debug for CheckState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CheckState")
-            .field("roots", &self.roots)
+            .field("roots", &self.meta.roots)
             .finish_non_exhaustive()
     }
 }
@@ -232,7 +288,51 @@ impl Drop for CheckState {
 }
 
 impl CheckState {
-    pub fn note_root(&mut self, root: &Path) {
+    pub(crate) fn note_root(&mut self, root: &Path) {
+        self.meta.note_root(root);
+    }
+
+    /// Whether the scratch root is explicit (shared by every check of this instance and kept),
+    /// rather than a per-process temp dir removed on drop.
+    fn explicit_scratch(&self) -> bool {
+        self.scratch_dir.is_some() || std::env::var_os("SACE_RS_SCRATCH_DIR").is_some()
+    }
+
+    /// The scratch root: [`Self::scratch_dir`], else `SACE_RS_SCRATCH_DIR`, else a temp dir.
+    fn scratch_root(&self) -> PathBuf {
+        configured_dir(
+            self.scratch_dir.as_deref(),
+            "SACE_RS_SCRATCH_DIR",
+            "scratch",
+        )
+    }
+
+    /// The Cargo target root: [`Self::target_dir`], else `SACE_RS_TARGET_DIR`, else a temp dir.
+    fn target_root(&self) -> PathBuf {
+        configured_dir(self.target_dir.as_deref(), "SACE_RS_TARGET_DIR", "target")
+    }
+}
+
+/// Import roots plus the `cargo metadata` / workspace-membership cache. Cheap to keep twice:
+/// the `cargo check` side owns one inside [`CheckState`], the AST side owns another, so a
+/// parse, an analysis or a move plan never waits for a running `cargo check`.
+#[derive(Debug, Default)]
+pub(crate) struct MetaCache {
+    /// Import roots seen by this adapter (canonical), most recent last.
+    pub(crate) roots: Vec<PathBuf>,
+    /// `cargo metadata` per manifest dir, keyed by the [`membership_key`] of its manifests.
+    metadata: BTreeMap<PathBuf, (String, Value)>,
+    /// Package dir -> (its Cargo workspace root (canonical), [`membership_key`] at the time),
+    /// learned from `cargo metadata`: one metadata call answers every member of that workspace,
+    /// and an edited `members` / `exclude` (or a new outer `[workspace]`) invalidates the entry.
+    ws_of: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Snapshot-mirror root -> the build-inputs key of its graph-backed manifests
+    /// ([`SnapshotMirrorFiles::build_inputs_key`]), part of every [`membership_key`] below it.
+    mirror_keys: BTreeMap<PathBuf, String>,
+}
+
+impl MetaCache {
+    pub(crate) fn note_root(&mut self, root: &Path) {
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         self.roots.retain(|r| r != &root);
         self.roots.push(root);
@@ -309,8 +409,8 @@ fn rust_containers(snap: &Snapshot) -> impl Iterator<Item = &crate::model::Conta
 }
 
 /// Pick the import root whose files best match the snapshot's containers.
-pub fn pick_root(state: &CheckState, snap: &Snapshot) -> Option<PathBuf> {
-    let mut cands: Vec<PathBuf> = state.roots.clone();
+pub(crate) fn pick_root(roots: &[PathBuf], snap: &Snapshot) -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = roots.to_vec();
     if let Ok(env_root) = std::env::var("SACE_REPO_ROOT") {
         let p = fs::canonicalize(&env_root).unwrap_or_else(|_| PathBuf::from(env_root));
         cands.retain(|r| r != &p);
@@ -365,7 +465,7 @@ fn has_manifest_ancestor(root: &Path, file: &Path) -> bool {
 
 /// Canonical Cargo workspace root of the package in `pkg_dir`, exactly as Cargo resolves it
 /// (`members` globs, `exclude`, a standalone `[workspace]`, `package.workspace`).
-fn workspace_root_of(state: &mut CheckState, pkg_dir: &Path) -> Result<PathBuf, String> {
+fn workspace_root_of(state: &mut MetaCache, pkg_dir: &Path) -> Result<PathBuf, String> {
     if let Some((ws, key)) = state.ws_of.get(pkg_dir)
         && *key == membership_key(state, pkg_dir, ws)
     {
@@ -399,7 +499,7 @@ fn workspace_root_of(state: &mut CheckState, pkg_dir: &Path) -> Result<PathBuf, 
 ///
 /// A package Cargo cannot place falls back to its own dir to report Cargo's error.
 fn manifest_for_file(
-    state: &mut CheckState,
+    state: &mut MetaCache,
     legacy: Option<&Path>,
     file: &Path,
 ) -> Result<PathBuf, String> {
@@ -500,14 +600,14 @@ fn find_manifest_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn cargo_bin() -> String {
+pub(crate) fn cargo_bin() -> String {
     std::env::var("SACE_CARGO")
         .or_else(|_| std::env::var("CARGO"))
         .unwrap_or_else(|_| "cargo".into())
 }
 
 /// A parent `cargo test`'s per-package environment must never leak into nested cargo / RA runs.
-pub const CARGO_ENV_SCRUB: &[&str] = &[
+pub(crate) const CARGO_ENV_SCRUB: &[&str] = &[
     "CARGO_MANIFEST_DIR",
     "CARGO_PKG_NAME",
     "CARGO_PRIMARY_PACKAGE",
@@ -533,7 +633,7 @@ fn cargo_cmd() -> Command {
 }
 
 /// Logical cores this process may use (1 when unknown).
-pub fn available_cores() -> usize {
+pub(crate) fn available_cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
@@ -541,7 +641,7 @@ pub fn available_cores() -> usize {
 /// An explicit, non-empty `CARGO_BUILD_JOBS` is never overridden. Otherwise a positive
 /// `SACE_CARGO_JOBS` wins, else a third of the cores clamped to 2..=6: several concurrent
 /// validations (each a cargo with its own rustc pool) must not oversubscribe a laptop.
-pub fn default_build_jobs(
+pub(crate) fn default_build_jobs(
     explicit: Option<&str>,
     sace_jobs: Option<&str>,
     cores: usize,
@@ -557,12 +657,12 @@ pub fn default_build_jobs(
 }
 
 /// The `nice` binary used to lower the CPU priority of background builds.
-pub const NICE_BIN: &str = "/usr/bin/nice";
+pub(crate) const NICE_BIN: &str = "/usr/bin/nice";
 
 /// Niceness for background cargo / rustc runs from `SACE_BUILD_NICE`: unset, empty or unparsable
 /// means 10, `0` (or negative) disables it, larger values are capped at 19. Only `nice` is used,
-/// never a QoS / background policy, so Apple Silicon keeps the work on performance cores.
-pub fn build_niceness(raw: Option<&str>) -> Option<u8> {
+/// never a `QoS` / background policy, so Apple Silicon keeps the work on performance cores.
+pub(crate) fn build_niceness(raw: Option<&str>) -> Option<u8> {
     let n = raw
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -574,7 +674,7 @@ pub fn build_niceness(raw: Option<&str>) -> Option<u8> {
 /// `program` run through `nice -n <niceness>` when a niceness is given and `nice_bin` exists,
 /// else `program` itself. `nice` execs `program` in place (same pid, same process group, same
 /// stdio), so exit codes, output and process-group kills are unchanged.
-pub fn niced_command(
+pub(crate) fn niced_command(
     program: impl AsRef<std::ffi::OsStr>,
     niceness: Option<u8>,
     nice_bin: &Path,
@@ -590,7 +690,7 @@ pub fn niced_command(
 }
 
 /// A background build tool (`cargo`, replayed `rustc`) at the `SACE_BUILD_NICE` priority.
-pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     niced_command(
         program,
         build_niceness(std::env::var("SACE_BUILD_NICE").ok().as_deref()),
@@ -600,8 +700,8 @@ pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// `cargo metadata --no-deps` of `manifest_dir`, cached until any manifest that decides its
 /// workspace changes ([`membership_key`]).
-pub(crate) fn metadata(state: &mut CheckState, manifest_dir: &Path) -> Result<Value, String> {
-    if let Some((key, v)) = state.meta_cache.get(manifest_dir)
+pub(crate) fn metadata(state: &mut MetaCache, manifest_dir: &Path) -> Result<Value, String> {
+    if let Some((key, v)) = state.metadata.get(manifest_dir)
         && *key == metadata_key(state, manifest_dir, v)
     {
         return Ok(v.clone());
@@ -628,7 +728,7 @@ pub(crate) fn metadata(state: &mut CheckState, manifest_dir: &Path) -> Result<Va
         serde_json::from_slice(&out.stdout).map_err(|e| format!("bad cargo metadata JSON: {e}"))?;
     let key = metadata_key(state, manifest_dir, &v);
     state
-        .meta_cache
+        .metadata
         .insert(manifest_dir.to_path_buf(), (key, v.clone()));
     Ok(v)
 }
@@ -636,20 +736,27 @@ pub(crate) fn metadata(state: &mut CheckState, manifest_dir: &Path) -> Result<Va
 /// Cache key of a `cargo metadata` result: [`membership_key`] plus the content of every package
 /// manifest it lists, so an edited dependency list (a new workspace edge) refreshes the package
 /// graph that `-p` scoping walks.
-fn metadata_key(state: &CheckState, manifest_dir: &Path, meta: &Value) -> String {
+fn metadata_key(state: &MetaCache, manifest_dir: &Path, meta: &Value) -> String {
     let ws_root = PathBuf::from(meta["workspace_root"].as_str().unwrap_or(""));
     let mut s = membership_key(state, manifest_dir, &ws_root);
     for pkg in meta["packages"].as_array().into_iter().flatten() {
         if let Some(m) = pkg["manifest_path"].as_str() {
             let h = fs::read(m).map_or_else(|_| "-".into(), |b| sha256_hex(&b));
-            s.push_str(&format!("\n{m}={h}"));
+            _ = write!(s, "\n{m}={h}");
         }
     }
     sha256_hex(s.as_bytes())
 }
 
+/// A 1-based source line as a diagnostic `u32` (saturating).
+pub(crate) fn line_u32(line: usize) -> u32 {
+    u32::try_from(line).unwrap_or(u32::MAX)
+}
+
+/// `s` as a TOML basic string (a JSON string literal is one: same escapes, same quotes).
+/// Serializing a `&str` cannot fail.
 fn toml_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap()
+    serde_json::to_string(s).unwrap_or_default()
 }
 
 fn toml_list(v: &Value) -> String {
@@ -664,10 +771,10 @@ fn toml_list(v: &Value) -> String {
 }
 
 fn rel_to(p: &str, base: &Path) -> String {
-    Path::new(p)
-        .strip_prefix(base)
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| p.to_string())
+    Path::new(p).strip_prefix(base).map_or_else(
+        |_| p.to_string(),
+        |r| r.to_string_lossy().replace('\\', "/"),
+    )
 }
 
 /// Extract top-level TOML `[header]` sections whose header name satisfies `pred`.
@@ -751,15 +858,16 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
     let mut t = String::new();
     t.push_str("# Generated by sace-adapter-rs from `cargo metadata` (standalone copy of a workspace member).\n");
     t.push_str("[package]\n");
-    t.push_str(&format!(
-        "name = {}\nversion = {}\nedition = {}\npublish = false\n",
+    _ = writeln!(
+        t,
+        "name = {}\nversion = {}\nedition = {}\npublish = false",
         toml_str(&s("name")),
         toml_str(&s("version")),
         toml_str(&s("edition"))
-    ));
+    );
     t.push_str("autobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n");
     if let Some(l) = pkg["links"].as_str() {
-        t.push_str(&format!("links = {}\n", toml_str(l)));
+        _ = writeln!(t, "links = {}", toml_str(l));
     }
     let targets = pkg["targets"].as_array().cloned().unwrap_or_default();
     let kinds = |tg: &Value| -> Vec<String> {
@@ -774,10 +882,13 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
         .iter()
         .find(|tg| kinds(tg).iter().any(|k| k == "custom-build"))
     {
-        Some(b) => t.push_str(&format!(
-            "build = {}\n",
-            toml_str(&rel_to(b["src_path"].as_str().unwrap_or(""), manifest_dir))
-        )),
+        Some(b) => {
+            _ = writeln!(
+                t,
+                "build = {}",
+                toml_str(&rel_to(b["src_path"].as_str().unwrap_or(""), manifest_dir))
+            );
+        }
         None => t.push_str("build = false\n"),
     }
     for tg in &targets {
@@ -790,34 +901,38 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
                 "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
             )
         }) {
-            t.push_str(&format!(
-                "\n[lib]\nname = {}\npath = {}\n",
+            _ = writeln!(
+                t,
+                "\n[lib]\nname = {}\npath = {}",
                 toml_str(name),
                 toml_str(&path)
-            ));
+            );
             if k.iter().any(|k| k == "proc-macro") {
                 t.push_str("proc-macro = true\n");
             } else {
-                t.push_str(&format!("crate-type = {}\n", toml_list(&tg["crate_types"])));
+                _ = writeln!(t, "crate-type = {}", toml_list(&tg["crate_types"]));
             }
         } else if k.iter().any(|k| k == "bin") {
-            t.push_str(&format!(
-                "\n[[bin]]\nname = {}\npath = {}\n",
+            _ = writeln!(
+                t,
+                "\n[[bin]]\nname = {}\npath = {}",
                 toml_str(name),
                 toml_str(&path)
-            ));
+            );
         } else if k.iter().any(|k| k == "test") {
-            t.push_str(&format!(
-                "\n[[test]]\nname = {}\npath = {}\n",
+            _ = writeln!(
+                t,
+                "\n[[test]]\nname = {}\npath = {}",
                 toml_str(name),
                 toml_str(&path)
-            ));
+            );
         } else if k.iter().any(|k| k == "example") {
-            t.push_str(&format!(
-                "\n[[example]]\nname = {}\npath = {}\n",
+            _ = writeln!(
+                t,
+                "\n[[example]]\nname = {}\npath = {}",
                 toml_str(name),
                 toml_str(&path)
-            ));
+            );
         }
     }
     if let Some(feats) = pkg["features"].as_object()
@@ -825,7 +940,7 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
     {
         t.push_str("\n[features]\n");
         for (k, v) in feats {
-            t.push_str(&format!("{} = {}\n", toml_str(k), toml_list(v)));
+            _ = writeln!(t, "{} = {}", toml_str(k), toml_list(v));
         }
     }
     let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -852,8 +967,7 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
         if let Some(git) = source.strip_prefix("git+") {
             let (url, frag) = git
                 .split_once('#')
-                .map(|(u, f)| (u, Some(f)))
-                .unwrap_or((git, None));
+                .map_or((git, None), |(u, f)| (u, Some(f)));
             let url = url.split('?').next().unwrap_or(url);
             fields.push(format!("git = {}", toml_str(url)));
             if let Some(rev) = frag {
@@ -885,7 +999,7 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
         ));
     }
     for (sec, lines) in sections {
-        t.push_str(&format!("\n[{sec}]\n{}\n", lines.join("\n")));
+        _ = writeln!(t, "\n[{sec}]\n{}", lines.join("\n"));
     }
     let member_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
     let ws_toml = fs::read_to_string(ws_root.join("Cargo.toml")).unwrap_or_default();
@@ -904,11 +1018,11 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
             h == "workspace.lints" || h.starts_with("workspace.lints.")
         }) {
             let renamed = header.strip_prefix("workspace.").unwrap_or(&header);
-            t.push_str(&format!("\n[{renamed}]\n{}\n", lines.join("\n")));
+            _ = writeln!(t, "\n[{renamed}]\n{}", lines.join("\n"));
         }
     } else {
         for (header, lines) in member_lints {
-            t.push_str(&format!("\n[{header}]\n{}\n", lines.join("\n")));
+            _ = writeln!(t, "\n[{header}]\n{}", lines.join("\n"));
         }
     }
     for (header, lines) in extract_toml_sections(&ws_toml, |h| {
@@ -918,7 +1032,7 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> Stri
             .iter()
             .map(|line| absolutize_patch_line(line, ws_root))
             .collect();
-        t.push_str(&format!("\n[{header}]\n{}\n", rewritten.join("\n")));
+        _ = writeln!(t, "\n[{header}]\n{}", rewritten.join("\n"));
     }
     t.push_str("\n# Standalone: never join an enclosing workspace.\n[workspace]\n");
     t
@@ -999,14 +1113,18 @@ fn mirror_base_files(dir: &Path) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// Write `bytes` to `path` only when they differ, so an unchanged mirror file keeps its mtime
+/// (and cargo its warm fingerprint); a changed one always advances its mtime (#284).
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(false);
     }
+    let previous = fs::metadata(path).and_then(|meta| meta.modified()).ok();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    ensure_mtime_advanced(path, previous);
     Ok(true)
 }
 
@@ -1043,12 +1161,20 @@ fn sync_permissions(_src: &Path, _dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn env_dir(var: &str, default_leaf: &str) -> PathBuf {
-    let dir = std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| {
-        std::env::temp_dir()
-            .join("sace-adapter-rs")
-            .join(default_leaf)
-    });
+fn configured_dir(explicit: Option<&Path>, var: &str, default_leaf: &str) -> PathBuf {
+    let dir = explicit.map_or_else(
+        || {
+            std::env::var(var).map_or_else(
+                |_| {
+                    std::env::temp_dir()
+                        .join("sace-adapter-rs")
+                        .join(default_leaf)
+                },
+                PathBuf::from,
+            )
+        },
+        Path::to_path_buf,
+    );
     // Cargo runs with the mirror as its cwd. Resolve relative overrides in the adapter so
     // Cargo and the target lock use the same directory.
     std::path::absolute(&dir).unwrap_or(dir)
@@ -1319,7 +1445,7 @@ impl PackageScope {
             .iter()
             .map(|p| mirror.paths.to_mirror(p))
             .collect::<Option<_>>()?;
-        let meta = metadata(state, &ctx.manifest_dir).ok()?;
+        let meta = metadata(&mut state.meta, &ctx.manifest_dir).ok()?;
         let graph = Self::workspace_members(&meta, &ctx.manifest_dir)?;
         let members: Vec<_> = graph
             .iter()
@@ -1331,7 +1457,7 @@ impl PackageScope {
         let has_non_rust_input = ctx
             .projections
             .keys()
-            .any(|p| !p.ends_with(".rs") && !Self::is_build_config(p));
+            .any(|p| !import::is_rs_path(p) && !Self::is_build_config(p));
         let direct_only =
             ctx.hints.direct_packages_only && ctx.deleted.is_empty() && !has_non_rust_input;
         let selected = Self::affected(&members, &graph, &rel, direct_only)?;
@@ -1407,16 +1533,16 @@ fn sync_mirror(
     deleted: &BTreeSet<String>,
     leaf: &str,
 ) -> Result<Mirror, String> {
-    let meta = metadata(state, manifest_dir)?;
+    let meta = metadata(&mut state.meta, manifest_dir)?;
     let ws_root = PathBuf::from(meta["workspace_root"].as_str().unwrap_or(""));
     let ws_root = fs::canonicalize(&ws_root).unwrap_or(ws_root);
     let workspace_mode = ws_root == manifest_dir;
     let paths = PathMap::new(root, manifest_dir);
     if state.snapshot_mirrors.contains_key(root) {
-        let mut external = if !paths.sub_prefix.is_empty() {
-            external_path_packages(state, root, manifest_dir, &meta)?
-        } else {
+        let mut external = if paths.sub_prefix.is_empty() {
             BTreeSet::new()
+        } else {
+            external_path_packages(state, root, manifest_dir, &meta)?
         };
         if let Some(files) = state.snapshot_mirrors.get(root) {
             external.extend(possible_dependency_packages(
@@ -1478,12 +1604,14 @@ fn sync_mirror(
                 })
             }));
     let key = manifest_cache_key(manifest_dir);
-    let explicit_scratch = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
+    let explicit_scratch = state.explicit_scratch();
     let scratch_parent = if explicit_scratch {
-        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(&key)
+        state.scratch_root().join(&key)
     } else {
         // Concurrent adapter processes must use isolated projected sources.
-        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(format!("{key}-p{}", std::process::id()))
+        state
+            .scratch_root()
+            .join(format!("{key}-p{}", std::process::id()))
     };
     let layout = repo_layout.then(|| {
         let root_key = manifest_cache_key(root);
@@ -1613,7 +1741,7 @@ fn external_path_packages(
             out.insert(rel.to_string_lossy().replace('\\', "/"));
         }
         if !index.contains_key(&dir) {
-            let m = metadata(state, &dir)?;
+            let m = metadata(&mut state.meta, &dir)?;
             index_path_packages(&m, &mut index);
         }
         let Some((manifest, deps)) = index.get(&dir) else {
@@ -1653,7 +1781,9 @@ fn index_path_packages(meta: &Value, index: &mut BTreeMap<PathBuf, (PathBuf, Vec
 fn span_location(span: &Value) -> (String, u32) {
     (
         span["file_name"].as_str().unwrap_or("").to_string(),
-        span["line_start"].as_u64().unwrap_or(1) as u32,
+        span["line_start"]
+            .as_u64()
+            .map_or(1, |line| u32::try_from(line).unwrap_or(u32::MAX)),
     )
 }
 
@@ -1790,29 +1920,34 @@ struct CargoRun {
 /// otherwise share `lib<name>-<hash>.rmeta` and mtime freshness could replay one mirror's verdict
 /// for the other — a false accept. Mirrors of the same manifest share the dir under
 /// `.sace-target.lock` and the last-builder marker (`prepare_shared_target`).
-fn target_dir_for(manifest_dir: &Path) -> PathBuf {
-    env_dir("SACE_RS_TARGET_DIR", "target").join(manifest_cache_key(manifest_dir))
+fn target_dir_for(state: &CheckState, manifest_dir: &Path) -> PathBuf {
+    state.target_root().join(manifest_cache_key(manifest_dir))
 }
 
 fn manifest_cache_key(path: &Path) -> String {
-    // Real manifest directories canonicalize to the same spelling, including Windows drive
-    // aliases and junctions. Hash that spelling to retain existing canonical cache directories.
-    let key = fs::canonicalize(path)
-        .map(|canonical| canonical.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| cache_path(path));
-    sha256_hex(key.as_bytes())[..16].to_owned()
+    sha256_hex(cache_path_key(path).as_bytes())[..16].to_owned()
+}
+
+/// The one spelling of `path` for cache keys and the last-mirror marker (#284): canonicalized
+/// when it exists (drive aliases, junctions, symlinks), THEN normalized, so a Windows verbatim
+/// `\\?\C:\x` and an ordinary `C:/x` / `c:\x` spelling of one directory share a key.
+fn cache_path_key(path: &Path) -> String {
+    fs::canonicalize(path).map_or_else(|_| cache_path(path), |canonical| cache_path(&canonical))
 }
 
 fn cache_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if cfg!(windows) {
-        let mut path = compiler_path(&path);
+    normalize_cache_path(&path.to_string_lossy(), cfg!(windows))
+}
+
+fn normalize_cache_path(path: &str, windows: bool) -> String {
+    if windows {
+        let mut path = compiler_path(path);
         if matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
             path[..1].make_ascii_uppercase();
         }
         path
     } else {
-        path.into_owned()
+        path.to_owned()
     }
 }
 
@@ -1822,13 +1957,11 @@ const LAST_MIRROR_MARKER: &str = ".sace-last-mirror";
 /// sources. A recapture in the same mirror only needs to dirty the selected primary packages,
 /// so unchanged projected dependencies stay fresh.
 fn prepare_shared_target(mirror: &Mirror, ctx: &Ctx<'_>, force: bool) {
-    let current = cache_path(&mirror.scratch);
+    let current = cache_path_key(&mirror.scratch);
     let same_mirror =
         fs::read_to_string(ctx.target_dir.join(LAST_MIRROR_MARKER)).is_ok_and(|last| {
-            let last = Path::new(&last);
-            cache_path(last) == current
-                || (last.is_absolute()
-                    && fs::canonicalize(last).is_ok_and(|path| cache_path(&path) == current))
+            let last = Path::new(last.trim_end());
+            cache_path(last) == current || (last.is_absolute() && cache_path_key(last) == current)
         });
     if force || !same_mirror {
         let selected = if same_mirror {
@@ -1869,17 +2002,27 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
     cmd.current_dir(&mirror.scratch)
         .env("CARGO_TARGET_DIR", &target_dir);
     if let Some(dir) = capture {
-        match std::env::current_exe() {
+        // Only an executable that runs `crate::rustc_wrapper_entry` first answers the
+        // `RUSTC_WRAPPER` protocol (a test harness or a host without the hook would not).
+        let wrapper = if crate::wrapper_capable() {
+            std::env::current_exe()
+        } else {
+            Err(std::io::Error::other(
+                "this executable does not install the RUSTC_WRAPPER hook",
+            ))
+        };
+        match wrapper {
             Ok(me) => {
                 cmd.env("RUSTC_WRAPPER", me)
                     .env(rustc_direct::CAPTURE_ENV, dir)
                     .env_remove("RUSTC_WORKSPACE_WRAPPER");
             }
             Err(e) => {
-                eprintln!("sace-adapter-rs: no current_exe for capture ({e}); plain cargo check")
+                eprintln!("sace-adapter-rs: no current_exe for capture ({e}); plain cargo check");
             }
         }
     }
+    note_cargo_start();
     let output = cmd.output();
     let output = match output {
         Ok(o) => o,
@@ -1896,7 +2039,7 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
     };
     let _ = fs::write(
         target_dir.join(LAST_MIRROR_MARKER),
-        cache_path(&mirror.scratch),
+        cache_path_key(&mirror.scratch),
     );
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let mut diags = Vec::new();
@@ -1988,7 +2131,11 @@ fn touch_overlay(
             continue;
         };
         if let Ok(f) = fs::File::options().write(true).open(&p) {
+            let previous = f.metadata().and_then(|meta| meta.modified()).ok();
             let _ = f.set_modified(t);
+            drop(f);
+            // A touch must still move it forward when `t` does not (#284).
+            ensure_mtime_advanced(&p, previous);
         }
     }
 }
@@ -2125,7 +2272,7 @@ fn scoped_fingerprint(
     for dir in package_dirs {
         let manifest = Path::new(dir).join("Cargo.toml");
         let hash = fs::read(&manifest).map_or_else(|_| "missing".into(), |b| sha256_hex(&b));
-        s.push_str(&format!("\n{}|{hash}", manifest.display()));
+        _ = write!(s, "\n{}|{hash}", manifest.display());
     }
     let local_root = mirror
         .layout
@@ -2134,7 +2281,7 @@ fn scoped_fingerprint(
     for directory in &mirror.external {
         let manifest = local_root.join(directory).join("Cargo.toml");
         if let Ok(bytes) = fs::read(manifest) {
-            s.push_str(&format!("\nmanifest:{directory}|{}", sha256_hex(&bytes)));
+            _ = write!(s, "\nmanifest:{directory}|{}", sha256_hex(&bytes));
         }
     }
     for (path, p) in ctx.projections {
@@ -2144,12 +2291,12 @@ fn scoped_fingerprint(
             .then(|| path.clone())
             .or_else(|| prebuilt(path))
         {
-            s.push_str(&format!("\n{rel}|{}", sha256_hex(p.text.as_bytes())));
+            _ = write!(s, "\n{rel}|{}", sha256_hex(p.text.as_bytes()));
         }
     }
     for path in ctx.deleted {
         if let Some(rel) = prebuilt(path) {
-            s.push_str(&format!("\n{rel}|deleted"));
+            _ = write!(s, "\n{rel}|deleted");
         }
     }
     sha256_hex(s.as_bytes())
@@ -2185,7 +2332,7 @@ fn stale_compile_time_input(
 ) -> Option<String> {
     projections
         .iter()
-        .filter(|(path, _)| !path.ends_with(".rs") && !PackageScope::is_build_config(path))
+        .filter(|(path, _)| !import::is_rs_path(path) && !PackageScope::is_build_config(path))
         .find(|(path, projection)| {
             paths.to_mirror(path).is_none_or(|rel| {
                 fs::read(root.join(rel)).ok().as_deref() != Some(projection.text.as_bytes())
@@ -2254,7 +2401,7 @@ fn ra_engine(
         let daemon = RaDaemon::spawn(
             &bin,
             &root,
-            ra_daemon::init_options(&target, ra_tests),
+            &ra_daemon::init_options(&target, ra_tests),
             hash.to_string(),
             &cfg,
         )?;
@@ -2292,7 +2439,7 @@ fn ra_engine(
     let mut want: BTreeMap<String, String> = BTreeMap::new();
     let mut files: Vec<String> = Vec::new();
     for (path, p) in ctx.projections {
-        if !path.ends_with(".rs") {
+        if !import::is_rs_path(path) {
             continue;
         }
         let Some(rel) = mirror.paths.to_mirror(path) else {
@@ -2389,7 +2536,7 @@ fn ra_engine(
 }
 
 #[cfg(test)]
-pub fn validate_scoped(
+pub(crate) fn validate_scoped(
     state: &mut CheckState,
     snap: &Snapshot,
     to_check: &BTreeSet<String>,
@@ -2403,6 +2550,9 @@ pub fn validate_scoped(
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ValidateHints {
     pub direct_packages_only: bool,
+    /// An interactive check that `commit` repeats without it (`ValidationHints::advisory`):
+    /// edits invisible to other crates by name may skip reverse dependents (#281).
+    pub advisory: bool,
 }
 
 pub(crate) fn validate_scoped_with_hints(
@@ -2457,7 +2607,7 @@ fn validate_inner(
                     _ => {
                         let v = syn::parse_file(&p.text)
                             .err()
-                            .map(|e| (e.span().start().line as u32, e.to_string()));
+                            .map(|e| (line_u32(e.span().start().line), e.to_string()));
                         if state.parse_memo.len() >= memo_cap {
                             state.parse_memo.clear();
                         }
@@ -2538,7 +2688,7 @@ fn validate_inner(
     }
 
     let graph_manifests = projections.keys().any(|p| is_cargo_manifest(p));
-    let Some(original_root) = pick_root(state, snap) else {
+    let Some(original_root) = pick_root(&state.meta.roots, snap) else {
         return vec![diag(
             ADAPTER_SYM,
             1,
@@ -2591,9 +2741,12 @@ fn validate_inner(
     // (a `Cargo.toml` / `Cargo.lock` container of another language) keeps `--workspace`.
     let mut unscoped = false;
     let mut direct_packages_only = hints.direct_packages_only && !to_check.is_empty();
+    // #281: an interactive check of crate-private edits only needs their own crates.
+    let mut private_only = hints.advisory && !to_check.is_empty();
     for sid in to_check {
         let Some(sv) = snap.symbols.get(sid) else {
             direct_packages_only = false;
+            private_only = false;
             continue;
         };
         if let Some(c) = snap.containers.get(&sv.container_id)
@@ -2601,17 +2754,24 @@ fn validate_inner(
         {
             unscoped = true;
             direct_packages_only = false;
+            private_only = false;
             let path = compiler_path(&c.path_meta);
-            if let Ok(manifest) = manifest_for_file(state, legacy.as_deref(), &root.join(&path)) {
+            if let Ok(manifest) =
+                manifest_for_file(&mut state.meta, legacy.as_deref(), &root.join(&path))
+            {
                 groups.entry(manifest).or_default().0 = true;
             }
         }
         if sv.language != "rust" {
             direct_packages_only = false;
+            private_only = false;
             continue;
         }
         if direct_packages_only && !is_direct_only_safe_rust_symbol(snap, sv) {
             direct_packages_only = false;
+        }
+        if private_only && !is_crate_private_rust_symbol(snap, sv) {
+            private_only = false;
         }
         // Deleted symbols are grouped too: a delete inside a nested workspace must be checked
         // against THAT workspace even when no live symbol of it is in `to_check`. A whole-file
@@ -2621,18 +2781,17 @@ fn validate_inner(
         let path_meta = match snap.containers.get(&sv.container_id) {
             Some(c) if c.language == "rust" => compiler_path(&c.path_meta),
             None if !sv.alive => {
-                match deleted_container_path(state, &original_root, &sv.container_id) {
-                    Some(p) => p,
-                    None => {
-                        unscoped = true;
-                        continue;
-                    }
+                if let Some(p) = deleted_container_path(state, &original_root, &sv.container_id) {
+                    p
+                } else {
+                    unscoped = true;
+                    continue;
                 }
             }
             _ => continue,
         };
         let file = root.join(&path_meta);
-        let manifest = match manifest_for_file(state, legacy.as_deref(), &file) {
+        let manifest = match manifest_for_file(&mut state.meta, legacy.as_deref(), &file) {
             Ok(m) => m,
             Err(e) => {
                 return vec![diag(
@@ -2670,9 +2829,10 @@ fn validate_inner(
         };
         let ctx = Ctx {
             root: root.clone(),
-            scratch_parent: env_dir("SACE_RS_SCRATCH_DIR", "scratch")
+            scratch_parent: state
+                .scratch_root()
                 .join(manifest_cache_key(&original_manifest)),
-            target_dir: target_dir_for(&original_manifest),
+            target_dir: target_dir_for(state, &original_manifest),
             manifest_dir,
             projections: &projections,
             ctr_of_path: &ctr_of_path,
@@ -2680,7 +2840,10 @@ fn validate_inner(
             all_targets,
             touched: (!unscoped).then_some(&touched),
             hints: ValidateHints {
-                direct_packages_only,
+                // Either proof narrows to the owning packages; `for_check` still widens for
+                // deletes, non-`.rs` inputs, build scripts and proc-macro crates.
+                direct_packages_only: direct_packages_only || private_only,
+                advisory: hints.advisory,
             },
         };
         let manifest_count = v.manifest_dirs.len();
@@ -2690,6 +2853,36 @@ fn validate_inner(
         }
     }
     diags
+}
+
+/// Whether no OTHER crate can name `sv` (#281): a Rust function, inherent method, `struct`,
+/// `enum` or `union` that is not `pub` (private, `pub(crate)`, `pub(super)`, `pub(in …)`), not
+/// exported by attribute (`#[macro_export]`, `#[no_mangle]`, `#[export_name]`, proc macros) and
+/// not a trait-impl or trait member (public through its trait). Every other kind fails closed:
+/// `const` values, type aliases, `mod` declarations, `impl` blocks and macros reach other crates
+/// even when not `pub`.
+///
+/// Advisory checks only: a crate-private type or `async fn` can still change the auto traits
+/// (`Send` / `Sync`) of a public type or future, which `commit`'s full check catches.
+fn is_crate_private_rust_symbol(snap: &Snapshot, sv: &crate::model::SymbolVersion) -> bool {
+    const EXPORTS: [&str; 4] = ["macro_export", "no_mangle", "export_name", "proc_macro"];
+    if sv.language != "rust"
+        || sv.visibility == "pub"
+        || !matches!(sv.kind.as_str(), "function" | "struct" | "enum" | "union")
+        || EXPORTS.iter().any(|export| sv.body.contains(export))
+    {
+        return false;
+    }
+    match &sv.parent_id {
+        None => true,
+        Some(parent_id) => snap.symbols.get(parent_id).is_some_and(|parent| {
+            parent.kind == "impl"
+                && matches!(
+                    parse_single_item(&parent.body),
+                    Ok(syn::Item::Impl(block)) if block.trait_.is_none()
+                )
+        }),
+    }
 }
 
 /// Whether a Rust symbol's body edit is guaranteed not to alter downstream crate compilation when
@@ -2741,7 +2934,7 @@ fn is_direct_only_safe_rust_symbol(snap: &Snapshot, sv: &crate::model::SymbolVer
         };
         !has_proc_macro_attr(&method.attrs) && sig_is_safe(&method.sig)
     } else {
-        let Ok(syn::Item::Fn(func)) = crate::extract::parse_single_item(&sv.body) else {
+        let Ok(syn::Item::Fn(func)) = parse_single_item(&sv.body) else {
             return false;
         };
         !has_proc_macro_attr(&func.attrs) && sig_is_safe(&func.sig)
@@ -2896,7 +3089,7 @@ fn test_only_containers(snap: &Snapshot) -> BTreeSet<String> {
 /// own, its workspace root's, and every manifest between it and the import root (an edited
 /// `members` / `exclude`, a new outer `[workspace]`). A changed key invalidates the cached
 /// `cargo metadata` and workspace membership, so no adapter restart is needed.
-fn membership_key(state: &CheckState, pkg_dir: &Path, ws_root: &Path) -> String {
+fn membership_key(state: &MetaCache, pkg_dir: &Path, ws_root: &Path) -> String {
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     dirs.insert(pkg_dir.to_path_buf());
     dirs.insert(ws_root.to_path_buf());
@@ -2904,7 +3097,7 @@ fn membership_key(state: &CheckState, pkg_dir: &Path, ws_root: &Path) -> String 
         if !state
             .roots
             .iter()
-            .chain(state.snapshot_mirrors.keys())
+            .chain(state.mirror_keys.keys())
             .any(|r| dir.starts_with(r))
         {
             break;
@@ -2912,13 +3105,13 @@ fn membership_key(state: &CheckState, pkg_dir: &Path, ws_root: &Path) -> String 
         dirs.insert(dir.to_path_buf());
     }
     let mut s = state
-        .snapshot_mirrors
+        .mirror_keys
         .iter()
         .find(|(root, _)| pkg_dir.starts_with(root))
-        .map_or_else(String::new, |(_, mirror)| mirror.build_inputs_key.clone());
+        .map_or_else(String::new, |(_, key)| key.clone());
     for d in dirs {
         let h = fs::read(d.join("Cargo.toml")).map_or_else(|_| "-".into(), |b| sha256_hex(&b));
-        s.push_str(&format!("{}={h}\n", d.display()));
+        _ = writeln!(s, "{}={h}", d.display());
     }
     sha256_hex(s.as_bytes())
 }
@@ -2950,7 +3143,7 @@ fn ignored_base_files(dir: &Path) -> Vec<String> {
     let size = |p: &Path| {
         fs::symlink_metadata(p)
             .ok()
-            .filter(|m| m.is_file())
+            .filter(fs::Metadata::is_file)
             .map(|m| m.len())
             .filter(|n| *n <= file_cap)
     };
@@ -3063,13 +3256,12 @@ fn rewrite_config_paths(text: &str, base: &Path) -> String {
                 .map(|l| (l.contains('/'), base.join(l)))
                 .filter(|(slash, p)| (*slash && p.exists()) || p.is_dir())
                 .map(|(_, p)| p);
-            match resolved {
-                Some(p) => out.push_str(&toml_str(&p.to_string_lossy())),
-                None => {
-                    out.push(quote);
-                    out.push_str(lit);
-                    out.push(quote);
-                }
+            if let Some(p) = resolved {
+                out.push_str(&toml_str(&p.to_string_lossy()));
+            } else {
+                out.push(quote);
+                out.push_str(lit);
+                out.push(quote);
             }
             rest = &body[j + 1..];
         }
@@ -3346,7 +3538,7 @@ mod tests {
             "tests/it/common.rs",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .collect();
         assert_eq!(got, want);
     }
@@ -3377,7 +3569,7 @@ mod tests {
     fn change_signature(snap: &mut Snapshot, sid: &str, body: &str) -> BTreeSet<String> {
         let sv = snap.symbols.get_mut(sid).unwrap();
         sv.body = body.to_string();
-        sv.contract = crate::model::Contract::new("rust", &surface_for(body));
+        sv.contract = crate::model::Contract::new("rust", surface_for(body));
         sv.rehash();
         let mut to_check = crate::resolve::impacted(snap, sid);
         to_check.insert(sid.to_string());
@@ -3715,8 +3907,8 @@ mod tests {
             ],
         );
         let (a, b) = (dir.join("a"), dir.join("b"));
-        assert_eq!(workspace_root_of(&mut state, &a).unwrap(), dir);
-        assert_eq!(workspace_root_of(&mut state, &b).unwrap(), dir);
+        assert_eq!(workspace_root_of(&mut state.meta, &a).unwrap(), dir);
+        assert_eq!(workspace_root_of(&mut state.meta, &b).unwrap(), dir);
         write(
             &dir,
             "Cargo.toml",
@@ -3728,12 +3920,12 @@ mod tests {
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
         );
         assert_eq!(
-            workspace_root_of(&mut state, &b).unwrap(),
+            workspace_root_of(&mut state.meta, &b).unwrap(),
             b,
             "stale membership dropped"
         );
-        assert_eq!(workspace_root_of(&mut state, &a).unwrap(), dir);
-        let meta = metadata(&mut state, &b).unwrap();
+        assert_eq!(workspace_root_of(&mut state.meta, &a).unwrap(), dir);
+        let meta = metadata(&mut state.meta, &b).unwrap();
         assert_eq!(
             fs::canonicalize(meta["workspace_root"].as_str().unwrap()).unwrap(),
             b
@@ -3743,7 +3935,7 @@ mod tests {
 
     #[test]
     fn pick_root_falls_back_to_manifest_ancestor_for_new_sace_only_files() {
-        let (dir, _orig, state) = real_crate(
+        let (dir, orig, state) = real_crate(
             "pick_root_new_only",
             &[
                 (
@@ -3757,13 +3949,13 @@ mod tests {
                 ("crates/new_crate/src/lib.rs", "pub fn existing() {}\n"),
             ],
         );
-        let mut ctr = _orig.containers.values().next().unwrap().clone();
+        let mut ctr = orig.containers.values().next().unwrap().clone();
         ctr.container_id = "ctr_new_mod".into();
         ctr.path_meta = "crates/new_crate/src/brand_new.rs".into();
         let mut snap = Snapshot::default();
         snap.containers.insert(ctr.container_id.clone(), ctr);
         assert_eq!(
-            pick_root(&state, &snap),
+            pick_root(&state.meta.roots, &snap),
             Some(dir.clone()),
             "snapshot containing only newly created SACE-only files must still locate its Cargo root"
         );
@@ -4095,7 +4287,7 @@ mod scope_tests {
         let dir = workspace("graph");
         let dir = fs::canonicalize(&dir).unwrap();
         let mut state = state_for(&dir);
-        let meta = metadata(&mut state, &dir).unwrap();
+        let meta = metadata(&mut state.meta, &dir).unwrap();
         let members = PackageScope::workspace_members(&meta, &dir).unwrap();
         assert_eq!(members.len(), 5);
         let dirs: Vec<_> = members
@@ -4143,7 +4335,7 @@ mod scope_tests {
             "crates/other/Cargo.toml",
             &package("other", "[dependencies]\nleaf = { path = \"../leaf\" }\n"),
         );
-        let meta = metadata(&mut state, &dir).unwrap();
+        let meta = metadata(&mut state.meta, &dir).unwrap();
         let members = PackageScope::workspace_members(&meta, &dir).unwrap();
         assert_eq!(
             PackageScope::affected(&dirs, &members, &set(&["crates/leaf/src/lib.rs"]), false),
@@ -4235,7 +4427,7 @@ mod scope_tests {
     fn edit(snap: &mut Snapshot, sid: &str, body: &str) -> BTreeSet<String> {
         let sv = snap.symbols.get_mut(sid).unwrap();
         sv.body = body.to_string();
-        sv.contract = crate::model::Contract::new("rust", &surface_for(body));
+        sv.contract = crate::model::Contract::new("rust", surface_for(body));
         sv.rehash();
         set(&[sid])
     }
@@ -4253,6 +4445,7 @@ mod scope_tests {
         let to_check = edit(&mut snap, &base, "pub fn base() -> u32 { 2 }");
         let hints = ValidateHints {
             direct_packages_only: true,
+            advisory: false,
         };
         let direct = validate_scoped_with_hints(&mut state, &snap, &to_check, Engine::Cargo, hints);
         assert!(direct.diagnostics.is_empty(), "{:?}", direct.to_json());
@@ -4370,6 +4563,7 @@ mod scope_tests {
             Engine::Cargo,
             ValidateHints {
                 direct_packages_only: true,
+                advisory: false,
             },
         );
         assert!(v.diagnostics.is_empty(), "{:?}", v.to_json());
@@ -4444,6 +4638,82 @@ mod scope_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #281: an ADVISORY check of a crate-private edit (a private `async fn`, a private
+    /// `struct`) checks only its own crate; the same edit's commit-time check and an advisory
+    /// `pub` signature change still check every reverse dependent.
+    #[test]
+    fn advisory_private_edits_check_only_their_own_crate() {
+        if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let dir = workspace("private");
+        let lib = "crates/base/src/lib.rs";
+        write(
+            &dir,
+            lib,
+            "pub fn base() -> u32 {\n    1\n}\n\nasync fn helper() -> u32 {\n    1\n}\n\n\
+             struct Inner {\n    v: u32,\n}\n\npub struct S;\n\ntrait Tr {\n    fn m(&self);\n}\n\n\
+             impl Tr for S {\n    fn m(&self) {}\n}\n\nimpl S {\n    pub(crate) fn own(&self) {}\n}\n",
+        );
+        let mut snap = import::import_repo(&dir).unwrap();
+        let mut state = state_for(&dir);
+        let advisory = ValidateHints {
+            direct_packages_only: false,
+            advisory: true,
+        };
+        let downstream = json!(["base", "leaf", "mid", "tool"]);
+
+        let helper = sym(&snap, lib, "helper");
+        let to_check = edit(&mut snap, &helper, "async fn helper() -> u64 {\n    2\n}");
+        let v = validate_scoped_with_hints(&mut state, &snap, &to_check, Engine::Cargo, advisory);
+        assert!(v.diagnostics.is_empty(), "{:?}", v.to_json());
+        assert_eq!(v.to_json()["packages"], json!(["base"]), "private async fn");
+
+        let inner = sym(&snap, lib, "Inner");
+        let to_check = edit(&mut snap, &inner, "struct Inner {\n    v: u64,\n}");
+        let v = validate_scoped_with_hints(&mut state, &snap, &to_check, Engine::Cargo, advisory);
+        assert!(v.diagnostics.is_empty(), "{:?}", v.to_json());
+        assert_eq!(v.to_json()["packages"], json!(["base"]), "private struct");
+
+        // `commit` repeats the check without `advisory`: the reverse dependents stay checked.
+        let full = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(full.diagnostics.is_empty(), "{:?}", full.to_json());
+        assert_eq!(full.to_json()["packages"], downstream);
+
+        // A `pub` signature change is visible downstream even in an advisory check.
+        let base = sym(&snap, lib, "base");
+        let to_check = edit(&mut snap, &base, "pub fn base(x: u32) -> u32 {\n    x\n}");
+        let v = validate_scoped_with_hints(&mut state, &snap, &to_check, Engine::Cargo, advisory);
+        assert_eq!(v.to_json()["packages"], downstream);
+        assert!(
+            v.diagnostics.iter().any(|d| d.message.contains("E0061")),
+            "the reverse dependent's stale call is still checked: {:?}",
+            v.diagnostics
+        );
+
+        // Visible through a trait or by kind: never crate-private.
+        let own = &snap.symbols[&sym(&snap, lib, "own")];
+        assert!(
+            is_crate_private_rust_symbol(&snap, own),
+            "pub(crate) inherent method"
+        );
+        assert!(
+            snap.symbols
+                .values()
+                .filter(|sv| sv.display_name == "m")
+                .all(|sv| !is_crate_private_rust_symbol(&snap, sv)),
+            "trait and trait-impl members are public through the trait"
+        );
+        let mut exported = snap.symbols[&helper].clone();
+        exported.body = "#[no_mangle]\nfn helper() -> u32 { 2 }".into();
+        assert!(!is_crate_private_rust_symbol(&snap, &exported));
+        let mut constant = snap.symbols[&helper].clone();
+        constant.kind = "const".into();
+        assert!(!is_crate_private_rust_symbol(&snap, &constant));
+        assert!(!is_crate_private_rust_symbol(&snap, &snap.symbols[&base]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn package_scope_drops_direct_hint_for_deleted_and_external_inputs() {
         if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
@@ -4483,6 +4753,7 @@ mod scope_tests {
             touched: Some(&touched),
             hints: ValidateHints {
                 direct_packages_only: true,
+                advisory: false,
             },
         };
         assert!(PackageScope::for_check(&mut state, &ctx, &mirror).is_none());
@@ -4496,12 +4767,126 @@ mod scope_tests {
     fn target_cache_uses_the_same_directory_for_manifest_aliases() {
         let dir = workspace("target_alias");
         let canonical = fs::canonicalize(&dir).unwrap();
-        let target = target_dir_for(&dir);
-        assert_eq!(target, target_dir_for(&canonical));
-        assert_eq!(target, target_dir_for(&dir.join("crates/..")));
-        assert_ne!(target, target_dir_for(&dir.join("crates/base")));
-        let existing_key = sha256_hex(canonical.to_string_lossy().as_bytes());
+        let state = CheckState::default();
+        let target = target_dir_for(&state, &dir);
+        assert_eq!(target, target_dir_for(&state, &canonical));
+        assert_eq!(target, target_dir_for(&state, &dir.join("crates/..")));
+        assert_ne!(target, target_dir_for(&state, &dir.join("crates/base")));
+        let existing_key = sha256_hex(cache_path(&canonical).as_bytes());
         assert!(target.ends_with(&existing_key[..16]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #284: Windows verbatim (`\\?\C:\…`), lower-case-drive and ordinary spellings of one
+    /// directory normalize to one cache spelling, canonicalized first; aliases of a real
+    /// directory share one cache key.
+    #[test]
+    fn cache_keys_normalize_after_canonicalize() {
+        for spelling in [
+            r"\\?\C:\repo\crates\a",
+            "C:/repo/crates/a",
+            r"c:\repo\crates\a",
+        ] {
+            assert_eq!(
+                normalize_cache_path(spelling, true),
+                "C:/repo/crates/a",
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            normalize_cache_path(r"\\?\UNC\server\share\x", true),
+            "//server/share/x"
+        );
+        assert_eq!(normalize_cache_path("/repo/a", false), "/repo/a");
+
+        let dir = workspace("cache_key");
+        let canonical = fs::canonicalize(&dir).unwrap();
+        assert_eq!(cache_path_key(&dir), cache_path(&canonical));
+        assert_eq!(
+            cache_path_key(&dir.join("crates/..")),
+            cache_path(&canonical)
+        );
+        assert_eq!(
+            manifest_cache_key(&dir.join("crates/..")),
+            manifest_cache_key(&canonical)
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.with_extension("alias");
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&canonical, &link).unwrap();
+            assert_eq!(manifest_cache_key(&link), manifest_cache_key(&dir));
+            let _ = fs::remove_file(&link);
+        }
+        let missing = dir.join("not/yet/created");
+        assert_eq!(cache_path_key(&missing), cache_path(&missing));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #284: a warm mirror re-sync leaves unchanged files' mtimes alone (cargo keeps their
+    /// fingerprints fresh), while a changed file's mtime ALWAYS ends strictly past its previous
+    /// mtime and the last cargo start, even when the clock (or a coarse filesystem) would not
+    /// advance it: otherwise cargo replays the old content's verdict.
+    #[test]
+    fn capture_keeps_a_warm_cargo_mirror_fresh() {
+        let dir = workspace("warm_fresh");
+        let path = dir.join("crates/base/src/lib.rs");
+        let modified = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        assert!(set_mtime(&path, old));
+
+        // Unchanged bytes: no write, no new mtime.
+        let same = fs::read(&path).unwrap();
+        assert!(!write_if_changed(&path, &same).unwrap());
+        assert_eq!(
+            modified(&path),
+            old,
+            "an unchanged mirror file keeps its mtime"
+        );
+
+        // A previous mtime the clock has not reached yet (coarse granularity, a clock step).
+        let ahead = wall_now() + Duration::from_hours(1);
+        assert!(set_mtime(&path, ahead));
+        assert!(write_if_changed(&path, b"pub fn base() -> u32 {\n    2\n}\n").unwrap());
+        assert!(
+            modified(&path) > ahead,
+            "a changed file must advance past its previous mtime"
+        );
+
+        // A watermark (the last cargo start) at or past the new mtime.
+        let fresh = dir.join("crates/base/src/fresh.rs");
+        fs::write(&fresh, "pub fn f() {}\n").unwrap();
+        let watermark = modified(&fresh) + Duration::from_hours(2);
+        advance_mtime_past(&fresh, None, watermark);
+        assert!(modified(&fresh) > watermark, "must land past the watermark");
+        let settled = modified(&fresh);
+        advance_mtime_past(&fresh, None, watermark);
+        assert_eq!(modified(&fresh), settled, "already past: left alone");
+
+        // A capture's touch of a selected overlay file advances it too.
+        let base = "crates/base/src/lib.rs";
+        let projections = BTreeMap::from([(
+            base.to_owned(),
+            Projection {
+                path: base.into(),
+                text: fs::read_to_string(&path).unwrap(),
+                map: Vec::new(),
+            },
+        )]);
+        let mirror = Mirror {
+            scratch: fs::canonicalize(&dir).unwrap(),
+            paths: PathMap::default(),
+            workspace_mode: true,
+            scope: None,
+            layout: None,
+            external: BTreeSet::new(),
+        };
+        let before_touch = modified(&path);
+        touch_overlay(&mirror, &projections, None);
+        assert!(
+            modified(&path) > before_touch,
+            "a capture touch never leaves an overlay file's mtime behind"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4525,7 +4910,7 @@ mod scope_tests {
                 )
             })
             .collect();
-        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for path in [base, mid] {
             fs::File::options()
                 .write(true)
@@ -4649,6 +5034,7 @@ mod scope_tests {
             Engine::Cargo,
             ValidateHints {
                 direct_packages_only: true,
+                advisory: false,
             },
         );
         assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
@@ -4730,7 +5116,7 @@ mod nested_path_dep_tests {
     fn edit(snap: &mut Snapshot, sid: &str, body: &str) {
         let sv = snap.symbols.get_mut(sid).unwrap();
         sv.body = body.to_string();
-        sv.contract = crate::model::Contract::new("rust", &surface_for(body));
+        sv.contract = crate::model::Contract::new("rust", surface_for(body));
         sv.rehash();
     }
 
@@ -4808,7 +5194,7 @@ mod nested_path_dep_tests {
     fn external_path_packages_are_the_transitive_closure_outside_the_nested_workspace() {
         let (dir, _snap, mut state) = repo("closure", &[]);
         let nested = dir.join("workspaces/wq");
-        let meta = metadata(&mut state, &nested).unwrap();
+        let meta = metadata(&mut state.meta, &nested).unwrap();
         let ext = external_path_packages(&mut state, &dir, &nested, &meta).unwrap();
         assert_eq!(ext, set(&["crates/dep", "crates/leaf"]));
         let _ = fs::remove_dir_all(&dir);
@@ -5149,8 +5535,8 @@ fn sync_snapshot_mirror(
     deleted: &BTreeSet<String>,
 ) -> Result<SnapshotMirror, String> {
     let key = manifest_cache_key(source_root);
-    let explicit = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
-    let cache = env_dir("SACE_RS_SCRATCH_DIR", "scratch");
+    let explicit = state.explicit_scratch();
+    let cache = state.scratch_root();
     let parent = if explicit {
         cache.join(format!("{key}-snapshot"))
     } else {
@@ -5173,6 +5559,7 @@ fn sync_snapshot_mirror(
     fs::create_dir_all(&root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
     // Forget the previous state until sync succeeds. A partial sync retries from the base.
     let previous = state.snapshot_mirrors.remove(&root);
+    state.meta.mirror_keys.remove(&root);
     let mut next = BTreeMap::new();
     for (path, file) in projections {
         if path
@@ -5211,16 +5598,27 @@ fn sync_snapshot_mirror(
             remove_mirror_file(&dest)?;
         }
     }
-    let build_inputs: String = next
+    let mut build_inputs = String::new();
+    for (path, hash) in next
         .iter()
         .filter(|(path, _)| PackageScope::is_build_config(path))
-        .map(|(path, hash)| format!("{path}|{}\n", hash.as_deref().unwrap_or("deleted")))
-        .collect();
+    {
+        _ = writeln!(
+            build_inputs,
+            "{path}|{}",
+            hash.as_deref().unwrap_or("deleted")
+        );
+    }
+    let build_inputs_key = sha256_hex(build_inputs.as_bytes());
+    state
+        .meta
+        .mirror_keys
+        .insert(root.clone(), build_inputs_key.clone());
     state.snapshot_mirrors.insert(
         root.clone(),
         SnapshotMirrorFiles {
             source_root: source_root.to_path_buf(),
-            build_inputs_key: sha256_hex(build_inputs.as_bytes()),
+            build_inputs_key,
             overlays: next,
         },
     );

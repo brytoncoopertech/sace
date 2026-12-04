@@ -1,4 +1,4 @@
-//! Deterministic one-way projection of a Rust container to `.rs` source + byte-exact SymbolMap.
+//! Deterministic one-way projection of a Rust container to `.rs` source + byte-exact `SymbolMap`.
 //!
 //! Layout: `external_imports` (inner attributes, `use`, `extern crate`) one per line, a blank
 //! line, then every live symbol body in `(order_rank, symbol_id)` order separated by blank lines.
@@ -10,17 +10,18 @@
 //! comments in impl bodies must re-import those containers (`sync_from_git` or a re-promotion);
 //! their legacy comments would otherwise project as ordinary text.
 
+use crate::model::SnapshotExt as _;
 use crate::model::{ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
-pub struct Projection {
+pub(crate) struct Projection {
     pub path: String,
     pub text: String,
     pub map: Vec<SymbolMapEntry>,
 }
 
-pub fn project(snap: &Snapshot, container_id: &str) -> Result<Projection, String> {
+pub(crate) fn project(snap: &Snapshot, container_id: &str) -> Result<Projection, String> {
     project_with(snap, container_id, &snap.container_symbols(container_id))
 }
 
@@ -74,7 +75,7 @@ fn project_impl(
     let mut emit_parent = |text: &mut String, map: &mut Vec<SymbolMapEntry>, end: usize| {
         let gap = body.get(cursor..end).unwrap_or_default();
         append_mapped(text, map, gap, parent_id, parent_line);
-        parent_line += gap.bytes().filter(|&b| b == b'\n').count() as u32;
+        parent_line += newlines(gap.as_bytes());
         cursor = end.max(cursor);
         parent_line
     };
@@ -120,7 +121,7 @@ fn impl_text(parent: &SymbolVersion, children: &[&SymbolVersion]) -> String {
 
 /// [`project`] with the container's live symbols already grouped (see
 /// [`Snapshot::symbols_by_container`]), so projecting every container stays `O(S log S)`.
-pub fn project_with(
+pub(crate) fn project_with(
     snap: &Snapshot,
     container_id: &str,
     syms: &[&SymbolVersion],
@@ -176,7 +177,7 @@ pub fn project_with(
     })
 }
 
-pub fn project_container(
+pub(crate) fn project_container(
     snap: &Snapshot,
     container_id: &str,
 ) -> Result<ProjectedContainer, String> {
@@ -189,24 +190,31 @@ pub fn project_container(
 }
 
 /// Map an exact projected byte to a symbol and a 1-based line within its body.
-pub fn locate_byte(p: &Projection, container_id: &str, line: u32, byte: usize) -> (String, u32) {
+pub(crate) fn locate_byte(
+    p: &Projection,
+    container_id: &str,
+    line: u32,
+    byte: usize,
+) -> (String, u32) {
     if let Some(entry) = p
         .map
         .iter()
         .find(|entry| (entry.start_byte..entry.end_byte).contains(&byte))
         && let Some(id) = &entry.symbol_id
     {
-        let offset = p.text.as_bytes()[entry.start_byte..byte]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count() as u32;
+        let offset = newlines(&p.text.as_bytes()[entry.start_byte..byte]);
         return (id.clone(), entry.line_offset + offset);
     }
     (container_id.to_string(), line.max(1))
 }
 
 /// Locate an LSP position, with 1-based lines and 0-based UTF-16 offsets.
-pub fn locate_utf16(p: &Projection, container_id: &str, line: u32, column: usize) -> (String, u32) {
+pub(crate) fn locate_utf16(
+    p: &Projection,
+    container_id: &str,
+    line: u32,
+    column: usize,
+) -> (String, u32) {
     let Some(start) = line_start(&p.text, line) else {
         return (container_id.to_string(), line.max(1));
     };
@@ -223,6 +231,13 @@ pub fn locate_utf16(p: &Projection, container_id: &str, line: u32, column: usize
     locate(p, container_id, line)
 }
 
+/// Number of `\n` bytes in `bytes`, as a `u32` line delta (saturating).
+fn newlines(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0_u32, |n, &b| n.saturating_add(u32::from(b == b'\n')))
+}
+
 fn line_start(text: &str, line: u32) -> Option<usize> {
     if line <= 1 {
         Some(0)
@@ -234,7 +249,7 @@ fn line_start(text: &str, line: u32) -> Option<usize> {
 }
 
 /// Map a 1-based line of a projected file to the item at its first non-indentation byte.
-pub fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
+pub(crate) fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
     let Some(start) = line_start(&p.text, line) else {
         return (container_id.to_string(), line.max(1));
     };
@@ -253,12 +268,12 @@ pub fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
 /// Ranks from older imports, and from `next_order_rank` (`max + 1`), keep their high part, so
 /// they never claim an import; a deleted symbol leaves a gap far below `1 << 32`, so it never
 /// shifts an import past a surviving item.
-pub const IMPORT_SLOT_SHIFT: u32 = 32;
+pub(crate) const IMPORT_SLOT_SHIFT: u32 = 32;
 
 /// Number of slot imports projected before a symbol of rank `order_rank`.
 /// A member slot rank (`sace_host::SLOT_RANK_FLAG`, e.g. a top-level item created with a child's
 /// `max + 1` rank) claims no import.
-pub fn import_slots(order_rank: u64) -> u64 {
+pub(crate) fn import_slots(order_rank: u64) -> u64 {
     if sace_host::is_slot_rank(order_rank) {
         return 0;
     }
@@ -266,7 +281,7 @@ pub fn import_slots(order_rank: u64) -> u64 {
 }
 
 /// `s` without leading whitespace and plain (non-inner-doc) comments.
-pub fn strip_leading_comments(mut s: &str) -> &str {
+pub(crate) fn strip_leading_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if s.starts_with("//") && !s.starts_with("//!") {
@@ -281,14 +296,14 @@ pub fn strip_leading_comments(mut s: &str) -> &str {
 
 /// Is this `external_imports` entry a shebang or an inner attribute (`#![..]`, `//!`, `/*!`)?
 /// Those are always projected first, whatever their position in the list.
-pub fn is_inner_entry(entry: &str) -> bool {
+pub(crate) fn is_inner_entry(entry: &str) -> bool {
     let core = strip_leading_comments(entry);
     core.starts_with("#!") || core.starts_with("//!") || core.starts_with("/*!")
 }
 
 /// May this import sit between items? `extern crate` (whose `#[macro_use]` is textually
 /// scoped) and inner attributes always stay in the header.
-pub fn slot_eligible(entry: &str) -> bool {
+pub(crate) fn slot_eligible(entry: &str) -> bool {
     !is_inner_entry(entry) && !strip_leading_comments(entry).contains("extern crate")
 }
 
@@ -393,16 +408,16 @@ fn layout<'a>(imports: &'a [String], syms: &[&'a SymbolVersion]) -> Vec<Element<
 }
 
 /// See [`IMPORT_SLOT_SHIFT`]: bit offset of the trailing-import count.
-pub const TRAILING_IMPORT_SHIFT: u32 = 44;
+pub(crate) const TRAILING_IMPORT_SHIFT: u32 = 44;
 
 /// Capacity of the [`import_slots`] field.
-pub const MAX_SLOT_IMPORTS: u64 = (1 << (TRAILING_IMPORT_SHIFT - IMPORT_SLOT_SHIFT)) - 1;
+pub(crate) const MAX_SLOT_IMPORTS: u64 = (1 << (TRAILING_IMPORT_SHIFT - IMPORT_SLOT_SHIFT)) - 1;
 
 /// Capacity of the [`trailing_imports`] field.
-pub const MAX_TRAILING_IMPORTS: u64 = 0xff;
+pub(crate) const MAX_TRAILING_IMPORTS: u64 = 0xff;
 
 /// Number of slot imports projected after the last symbol, when `order_rank` is its rank.
-pub fn trailing_imports(order_rank: u64) -> u64 {
+pub(crate) fn trailing_imports(order_rank: u64) -> u64 {
     if sace_host::is_slot_rank(order_rank) {
         return 0;
     }
@@ -412,7 +427,7 @@ pub fn trailing_imports(order_rank: u64) -> u64 {
 /// `order_rank` of item `index` with `before` slot imports ahead of it and `trailing` slot
 /// imports after it (only meaningful on the last item). Counts are clamped to their fields;
 /// [`crate::extract::extract_file`] hoists the excess into the header.
-pub fn encode_rank(index: u64, before: u64, trailing: u64) -> u64 {
+pub(crate) fn encode_rank(index: u64, before: u64, trailing: u64) -> u64 {
     (index & 0xffff_ffff)
         | (before.min(MAX_SLOT_IMPORTS) << IMPORT_SLOT_SHIFT)
         | (trailing.min(MAX_TRAILING_IMPORTS) << TRAILING_IMPORT_SHIFT)

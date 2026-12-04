@@ -764,6 +764,7 @@ impl LanguageAdapter for RouterAdapter {
                 direct_packages_only: hints.direct_packages_only
                     && ids.len() == base_count
                     && base_count == to_check.len(),
+                advisory: hints.advisory,
             };
             let slice = validation_view(overlay_snapshot, lang, &auxiliary);
             let (slice, input_diags) =

@@ -103,7 +103,10 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sace-adapter-stdio",
+ "sace-engine",
  "sace-host",
+ "sace-model",
  "serde",
  "serde_json",
  "sha2",
@@ -111,8 +114,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "sace-adapter-rs-sidecar"
+version = "0.1.0"
+dependencies = [
+ "sace-adapter-rs",
+ "sace-host",
+ "serde_json",
+]
+
+[[package]]
+name = "sace-adapter-stdio"
+version = "0.1.0"
+dependencies = [
+ "sace-engine",
+ "sace-host",
+ "sace-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sace-engine"
+version = "0.1.0"
+dependencies = [
+ "sace-model",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "sace-host"
 version = "0.1.0"
+
+[[package]]
+name = "sace-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "serde"
@@ -177,6 +218,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

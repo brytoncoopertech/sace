@@ -19,6 +19,7 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
@@ -26,7 +27,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// Default cap on open overlay documents (`SACE_RS_RA_MAX_VFS_OVERLAYS` overrides it).
-pub const MAX_VFS_OVERLAYS: usize = 256;
+pub(crate) const MAX_VFS_OVERLAYS: usize = 256;
 
 const MAX_FRAME_BYTES: usize = 64 << 20;
 const RSS_SAMPLE_EVERY: u64 = 16;
@@ -34,7 +35,7 @@ const MAX_RETRIES: u32 = 5;
 
 // ── LSP base protocol framing ───────────────────────────────────────────────────────────────
 
-pub fn encode_frame(msg: &Value) -> Vec<u8> {
+pub(crate) fn encode_frame(msg: &Value) -> Vec<u8> {
     let body = msg.to_string();
     let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
     out.extend_from_slice(body.as_bytes());
@@ -46,7 +47,7 @@ fn invalid(msg: impl Into<String>) -> std::io::Error {
 }
 
 /// Read one `Content-Length`-framed message. `Ok(None)` on a clean EOF between messages.
-pub fn read_frame<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_frame<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     let mut len: Option<usize> = None;
     let mut saw_header = false;
     loop {
@@ -88,7 +89,7 @@ pub fn read_frame<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
 /// RFC 8089 `file:` URI of `p`, percent-encoded. On Windows a drive path becomes
 /// `file:///C:/...` and a UNC path `file://server/share/...`, after any verbatim `\\?\` prefix
 /// is dropped, because rust-analyzer matches documents by these exact URIs.
-pub fn path_to_uri(p: &Path) -> String {
+pub(crate) fn path_to_uri(p: &Path) -> String {
     path_text_to_uri(&p.to_string_lossy(), cfg!(windows))
 }
 
@@ -123,7 +124,7 @@ fn path_text_to_uri(text: &str, windows: bool) -> String {
             }
             // The drive colon of `/C:/...` stays literal.
             b':' if drive && i == 2 => out.push(':'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => _ = write!(out, "%{b:02X}"),
         }
     }
     out
@@ -134,24 +135,24 @@ fn path_text_to_uri(text: &str, windows: bool) -> String {
 /// Per-URI `doc_version`, monotonically increasing for the daemon's lifetime (it survives
 /// `didClose`, so a reopened document never reuses a version).
 #[derive(Debug, Default)]
-pub struct VersionGate {
+pub(crate) struct VersionGate {
     current: BTreeMap<String, i32>,
 }
 
 impl VersionGate {
-    pub fn next(&mut self, key: &str) -> i32 {
+    pub(crate) fn next(&mut self, key: &str) -> i32 {
         let v = self.current.entry(key.to_string()).or_insert(0);
         *v += 1;
         *v
     }
 
-    pub fn current(&self, key: &str) -> Option<i32> {
+    pub(crate) fn current(&self, key: &str) -> Option<i32> {
         self.current.get(key).copied()
     }
 
     /// A pushed diagnostic set is only current if it carries exactly the last version sent.
     /// Older (stale), newer (impossible) and unversioned sets are all discarded.
-    pub fn accepts(&self, key: &str, version: Option<i64>) -> bool {
+    pub(crate) fn accepts(&self, key: &str, version: Option<i64>) -> bool {
         matches!((self.current(key), version), (Some(c), Some(v)) if i64::from(c) == v)
     }
 }
@@ -159,7 +160,7 @@ impl VersionGate {
 // ── VFS overlay planner ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VfsAction {
+pub(crate) enum VfsAction {
     Open {
         rel: String,
         version: i32,
@@ -176,7 +177,7 @@ pub enum VfsAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanError {
+pub(crate) enum PlanError {
     /// An in-memory-only document must disappear; RA removes such files asynchronously, so the
     /// only stale-free option is a fresh daemon.
     Restart(String),
@@ -192,7 +193,7 @@ struct OpenDoc {
 }
 
 #[derive(Debug)]
-pub struct OverlayVfs {
+pub(crate) struct OverlayVfs {
     docs: BTreeMap<String, OpenDoc>,
     pub gate: VersionGate,
     tick: u64,
@@ -200,7 +201,7 @@ pub struct OverlayVfs {
 }
 
 impl OverlayVfs {
-    pub fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             docs: BTreeMap::new(),
             gate: VersionGate::default(),
@@ -209,7 +210,7 @@ impl OverlayVfs {
         }
     }
 
-    pub fn open_count(&self) -> usize {
+    pub(crate) fn open_count(&self) -> usize {
         self.docs.len()
     }
 
@@ -217,7 +218,7 @@ impl OverlayVfs {
     /// `want` holds every projected file whose content differs from disk (or is not on disk);
     /// `base` reads a file's on-disk content. Validation happens before any state changes, so an
     /// `Err` leaves the planner exactly in sync with RA.
-    pub fn plan(
+    pub(crate) fn plan(
         &mut self,
         want: &BTreeMap<String, String>,
         base: &mut dyn FnMut(&str) -> Option<String>,
@@ -312,7 +313,7 @@ impl OverlayVfs {
 /// Budgets of the warm daemon, read from the environment once per call ([`RaConfig::from_env`]).
 /// Unset, empty or unparsable values fall back to the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RaConfig {
+pub(crate) struct RaConfig {
     /// `SACE_RS_RA_INIT_TIMEOUT_MS` (default 15000): workspace load plus the first pull.
     pub init_timeout: Duration,
     /// `SACE_RS_RA_TIMEOUT_MS` (default 5000): each warm diagnostics round.
@@ -328,13 +329,13 @@ pub struct RaConfig {
 }
 
 impl RaConfig {
-    pub fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         Self::from_lookup(|var| std::env::var(var).ok())
     }
 
     /// [`RaConfig::from_env`] over an arbitrary variable lookup (tests never mutate the process
     /// environment).
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         let num = |var: &str, default: u64| {
             get(var)
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -354,7 +355,7 @@ impl RaConfig {
 /// `SACE_RUST_ANALYZER`, else the `rust-analyzer` of the same toolchain as `cargo`, else
 /// `rustup which rust-analyzer` (run in the original manifest dir so its toolchain pin applies),
 /// else `rust-analyzer` on `PATH`.
-pub fn locate_rust_analyzer(cargo: &str, manifest_dir: &Path) -> PathBuf {
+pub(crate) fn locate_rust_analyzer(cargo: &str, manifest_dir: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("SACE_RUST_ANALYZER") {
         return PathBuf::from(p);
     }
@@ -382,7 +383,7 @@ pub fn locate_rust_analyzer(cargo: &str, manifest_dir: &Path) -> PathBuf {
     PathBuf::from(exe)
 }
 
-pub fn init_options(target_dir: &Path, all_targets: bool) -> Value {
+pub(crate) fn init_options(target_dir: &Path, all_targets: bool) -> Value {
     json!({
         "checkOnSave": false,
         "cachePriming": { "enable": true },
@@ -400,7 +401,7 @@ pub fn init_options(target_dir: &Path, all_targets: bool) -> Value {
 // ── Daemon ─────────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RaError {
+pub(crate) enum RaError {
     /// Still loading / priming: escalate this call, keep the daemon warming.
     NotReady(String),
     /// This edit cannot be represented within the budget: escalate, keep the daemon.
@@ -410,7 +411,7 @@ pub enum RaError {
 }
 
 impl RaError {
-    pub fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             RaError::NotReady(m) => format!("not ready: {m}"),
             RaError::Unsuitable(m) => format!("unsuitable: {m}"),
@@ -435,7 +436,7 @@ fn now() -> Instant {
 }
 
 #[derive(Debug)]
-pub struct RaDaemon {
+pub(crate) struct RaDaemon {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<Inbound>,
@@ -467,10 +468,10 @@ impl std::fmt::Debug for Inbound {
 
 impl RaDaemon {
     /// Spawn `rust-analyzer` rooted at `root` and complete the `initialize` handshake.
-    pub fn spawn(
+    pub(crate) fn spawn(
         bin: &Path,
         root: &Path,
-        init_options: Value,
+        init_options: &Value,
         manifest_hash: String,
         cfg: &RaConfig,
     ) -> Result<Self, RaError> {
@@ -538,7 +539,7 @@ impl RaDaemon {
         let root_uri = path_to_uri(root);
         let id = d.send_request(
             "initialize",
-            json!({
+            &json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
                 "workspaceFolders": [{ "uri": root_uri, "name": "sace-mirror" }],
@@ -568,11 +569,11 @@ impl RaDaemon {
                 "this rust-analyzer has no pull-diagnostics support (diagnosticProvider)".into(),
             ));
         }
-        d.notify("initialized", json!({}))?;
+        d.notify("initialized", &json!({}))?;
         Ok(d)
     }
 
-    pub fn pid(&self) -> u32 {
+    pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
 
@@ -587,11 +588,11 @@ impl RaDaemon {
             .map_err(|e| RaError::Fault(format!("write to rust-analyzer failed: {e}")))
     }
 
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), RaError> {
+    fn notify(&mut self, method: &str, params: &Value) -> Result<(), RaError> {
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    fn send_request(&mut self, method: &str, params: Value) -> Result<i64, RaError> {
+    fn send_request(&mut self, method: &str, params: &Value) -> Result<i64, RaError> {
         let id = self.next_id;
         self.next_id += 1;
         self.requests += 1;
@@ -664,7 +665,7 @@ impl RaDaemon {
     }
 
     /// Wait (until the init deadline at most) for the workspace to be loaded and RA quiescent.
-    pub fn wait_ready(&mut self) -> Result<(), RaError> {
+    pub(crate) fn wait_ready(&mut self) -> Result<(), RaError> {
         let deadline = self.ready_deadline;
         loop {
             if self.health == "error" {
@@ -682,17 +683,17 @@ impl RaDaemon {
         }
     }
 
-    pub fn health_ok(&self) -> bool {
+    pub(crate) fn health_ok(&self) -> bool {
         self.health == "ok"
     }
 
-    pub fn health_summary(&self) -> String {
+    pub(crate) fn health_summary(&self) -> String {
         format!("{} {}", self.health, self.health_message)
     }
 
     /// Synchronise the overlay, then pull diagnostics for every file in `files` (rel paths under
     /// the root). Returns the raw LSP diagnostics per file.
-    pub fn diagnostics(
+    pub(crate) fn diagnostics(
         &mut self,
         want: &BTreeMap<String, String>,
         base: &mut dyn FnMut(&str) -> Option<String>,
@@ -713,20 +714,20 @@ impl RaDaemon {
             match a {
                 VfsAction::Open { rel, version, text } => self.notify(
                     "textDocument/didOpen",
-                    json!({ "textDocument": {
+                    &json!({ "textDocument": {
                         "uri": uri(&rel, &root), "languageId": "rust", "version": version, "text": text
                     }}),
                 )?,
                 VfsAction::Change { rel, version, text } => self.notify(
                     "textDocument/didChange",
-                    json!({
+                    &json!({
                         "textDocument": { "uri": uri(&rel, &root), "version": version },
                         "contentChanges": [{ "text": text }],
                     }),
                 )?,
                 VfsAction::Close { rel } => self.notify(
                     "textDocument/didClose",
-                    json!({ "textDocument": { "uri": uri(&rel, &root) } }),
+                    &json!({ "textDocument": { "uri": uri(&rel, &root) } }),
                 )?,
             }
         }
@@ -741,7 +742,7 @@ impl RaDaemon {
             let root = self.root.clone();
             let id = self.send_request(
                 "textDocument/diagnostic",
-                json!({ "textDocument": { "uri": uri(rel, &root) } }),
+                &json!({ "textDocument": { "uri": uri(rel, &root) } }),
             )?;
             pending.insert(id, (rel.clone(), 0));
         }
@@ -770,7 +771,7 @@ impl RaDaemon {
                     let root = self.root.clone();
                     let id = self.send_request(
                         "textDocument/diagnostic",
-                        json!({ "textDocument": { "uri": uri(&rel, &root) } }),
+                        &json!({ "textDocument": { "uri": uri(&rel, &root) } }),
                     )?;
                     pending.insert(id, (rel, attempts + 1));
                     continue;
@@ -790,7 +791,7 @@ impl RaDaemon {
     }
 
     /// Request/RSS budget check (`invMemoryAndProcessBounded`). `Some(reason)` = recycle now.
-    pub fn over_budget(&mut self, cfg: &RaConfig) -> Option<String> {
+    pub(crate) fn over_budget(&mut self, cfg: &RaConfig) -> Option<String> {
         if self.requests >= cfg.max_requests {
             return Some(format!(
                 "request budget reached ({} >= {})",
@@ -813,11 +814,11 @@ impl RaDaemon {
     }
 
     /// Graceful `shutdown` + `exit`, then the `Drop` kill/wait fallback.
-    pub fn shutdown(mut self) {
-        let deadline = now() + Duration::from_millis(1_000);
-        if let Ok(id) = self.send_request("shutdown", Value::Null) {
+    pub(crate) fn shutdown(mut self) {
+        let deadline = now() + Duration::from_secs(1);
+        if let Ok(id) = self.send_request("shutdown", &Value::Null) {
             let _ = self.await_response(id, deadline);
-            let _ = self.notify("exit", Value::Null);
+            let _ = self.notify("exit", &Value::Null);
         }
         while now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -836,7 +837,7 @@ impl Drop for RaDaemon {
 }
 
 /// Resident set size of `pid` in KiB (on Windows its working set, from `tasklist`).
-pub fn rss_kib(pid: u32) -> Option<u64> {
+pub(crate) fn rss_kib(pid: u32) -> Option<u64> {
     if cfg!(windows) {
         let out = sace_host::command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
@@ -1118,8 +1119,8 @@ mod config_tests {
     #[test]
     fn budgets_default_when_unset_or_garbage() {
         let d = cfg(&[]);
-        assert_eq!(d.init_timeout, Duration::from_millis(15_000));
-        assert_eq!(d.timeout, Duration::from_millis(5_000));
+        assert_eq!(d.init_timeout, Duration::from_secs(15));
+        assert_eq!(d.timeout, Duration::from_secs(5));
         assert_eq!(d.max_requests, 500);
         assert_eq!(d.max_rss_kib, 1024 * 1024);
         assert_eq!(d.max_vfs_overlays, MAX_VFS_OVERLAYS);
@@ -1144,7 +1145,7 @@ mod config_tests {
             ("SACE_RS_RA_MAX_RSS_MIB", "4096"),
             ("SACE_RS_RA_MAX_VFS_OVERLAYS", "1024"),
         ]);
-        assert_eq!(c.init_timeout, Duration::from_millis(60_000));
+        assert_eq!(c.init_timeout, Duration::from_mins(1));
         assert_eq!(c.timeout, Duration::from_millis(250));
         assert_eq!(c.max_requests, 7);
         assert_eq!(c.max_rss_kib, 4096 * 1024);

@@ -8,7 +8,7 @@ use syn::{Attribute, ImplItem, Item, TraitItem, Type, Visibility};
 
 /// One top-level (non-import) item of a file.
 #[derive(Debug, Clone)]
-pub struct RawItem {
+pub(crate) struct RawItem {
     pub kind: String,
     pub namespace: String,
     /// Base name before `#n` de-duplication.
@@ -25,7 +25,7 @@ pub struct RawItem {
     pub order_rank: u64,
 }
 
-pub struct ImplMember {
+pub(crate) struct ImplMember {
     pub info: ItemInfo,
     pub range: std::ops::Range<usize>,
     pub doc: String,
@@ -33,7 +33,7 @@ pub struct ImplMember {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct RawFile {
+pub(crate) struct RawFile {
     /// Inner attributes (`#![...]`, `//!`), `use` and `extern crate` items, verbatim.
     pub external_imports: Vec<String>,
     pub items: Vec<RawItem>,
@@ -41,7 +41,7 @@ pub struct RawFile {
 }
 
 /// Kind / namespace / name / visibility of a parsed item, or `None` for import-like items.
-pub struct ItemInfo {
+pub(crate) struct ItemInfo {
     pub kind: &'static str,
     pub namespace: &'static str,
     pub name: String,
@@ -50,7 +50,7 @@ pub struct ItemInfo {
 
 /// Strip a UTF-8 BOM and a shebang line ourselves (so span offsets stay relative to `src`), then
 /// parse. Returns `(byte offset of the parsed text inside src, shebang, file)`.
-pub fn parse_source(src: &str) -> Result<(usize, Option<String>, syn::File), syn::Error> {
+pub(crate) fn parse_source(src: &str) -> Result<(usize, Option<String>, syn::File), syn::Error> {
     let mut base = 0usize;
     if src.starts_with('\u{feff}') {
         base = '\u{feff}'.len_utf8();
@@ -66,7 +66,7 @@ pub fn parse_source(src: &str) -> Result<(usize, Option<String>, syn::File), syn
     Ok((base, shebang, file))
 }
 
-pub fn span_range(span: Span, base: usize) -> (usize, usize) {
+pub(crate) fn span_range(span: Span, base: usize) -> (usize, usize) {
     let r = span.byte_range();
     (r.start + base, r.end + base)
 }
@@ -88,7 +88,7 @@ fn attach_start(src: &str, prev_end: usize, item_start: usize) -> usize {
     }
 }
 
-pub fn item_info(item: &Item, rank: usize) -> Option<ItemInfo> {
+pub(crate) fn item_info(item: &Item, rank: usize) -> Option<ItemInfo> {
     let mk = |kind, namespace, name: String, vis: &Visibility| ItemInfo {
         kind,
         namespace,
@@ -146,7 +146,7 @@ pub fn item_info(item: &Item, rank: usize) -> Option<ItemInfo> {
     })
 }
 
-pub fn vis_str(v: &Visibility) -> String {
+pub(crate) fn vis_str(v: &Visibility) -> String {
     match v {
         Visibility::Public(_) => "pub".into(),
         Visibility::Inherited => "private".into(),
@@ -162,15 +162,14 @@ pub fn vis_str(v: &Visibility) -> String {
 }
 
 /// Stable deterministic impl name: `impl_Type` / `impl_Trait_for_Type`.
-pub fn impl_name(i: &syn::ItemImpl) -> String {
+pub(crate) fn impl_name(i: &syn::ItemImpl) -> String {
     let ty = type_name(&i.self_ty);
     match &i.trait_ {
         Some((path, _)) => {
             let tr = path
                 .segments
                 .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_else(|| "Trait".into());
+                .map_or_else(|| "Trait".into(), |s| s.ident.to_string());
             let tr = if i.modifiers.polarity.is_some() {
                 format!("not_{tr}")
             } else {
@@ -182,14 +181,13 @@ pub fn impl_name(i: &syn::ItemImpl) -> String {
     }
 }
 
-pub fn type_name(t: &Type) -> String {
+pub(crate) fn type_name(t: &Type) -> String {
     match t {
         Type::Path(p) if p.qself.is_none() => p
             .path
             .segments
             .last()
-            .map(|s| s.ident.to_string())
-            .unwrap_or_else(|| "Type".into()),
+            .map_or_else(|| "Type".into(), |s| s.ident.to_string()),
         Type::Reference(r) => type_name(&r.elem),
         Type::Paren(p) => type_name(&p.elem),
         Type::Group(g) => type_name(&g.elem),
@@ -216,7 +214,7 @@ fn bounds_name<'a>(mut b: impl Iterator<Item = &'a syn::TypeParamBound>) -> Stri
 }
 
 /// Map to `[A-Za-z0-9_]`, collapsing runs of other characters into one `_`.
-pub fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         if c.is_ascii_alphanumeric() || c == '_' {
@@ -229,7 +227,7 @@ pub fn sanitize(s: &str) -> String {
     if t.is_empty() { "x".into() } else { t }
 }
 
-pub fn collapse(s: &str) -> String {
+pub(crate) fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -244,7 +242,7 @@ pub fn collapse(s: &str) -> String {
 /// items keeps the dense ranks `0..n`. In a run of `use` items, a blank-line gap is
 /// kept as leading whitespace on the following import. Trivia after the last element (an
 /// appended comment) stays attached to that element, so it round-trips byte-exactly (#260).
-pub fn extract_file(src: &str) -> RawFile {
+pub(crate) fn extract_file(src: &str) -> RawFile {
     let (base, shebang, file) = match parse_source(src) {
         Ok(v) => v,
         Err(e) => {
@@ -309,7 +307,8 @@ pub fn extract_file(src: &str) -> RawFile {
             None => pending.push(text),
             Some(info) => {
                 // Beyond the field's capacity, further slot imports are hoisted.
-                let room = (crate::project::MAX_SLOT_IMPORTS - slots_before) as usize;
+                let room = usize::try_from(crate::project::MAX_SLOT_IMPORTS - slots_before)
+                    .unwrap_or(usize::MAX);
                 let keep = pending.len().min(room);
                 header.extend(pending.drain(keep..));
                 slots_before += keep as u64;
@@ -332,7 +331,7 @@ pub fn extract_file(src: &str) -> RawFile {
     if let Some(last) = out.items.last_mut() {
         let keep = pending
             .len()
-            .min(crate::project::MAX_TRAILING_IMPORTS as usize);
+            .min(usize::try_from(crate::project::MAX_TRAILING_IMPORTS).unwrap_or(usize::MAX));
         last.order_rank = crate::project::encode_rank(
             last.order_rank,
             crate::project::import_slots(last.order_rank),
@@ -357,9 +356,9 @@ pub fn extract_file(src: &str) -> RawFile {
 }
 
 /// Parse a symbol body as exactly one item.
-pub fn parse_single_item(body: &str) -> Result<Item, (u32, String)> {
+pub(crate) fn parse_single_item(body: &str) -> Result<Item, (u32, String)> {
     let file = syn::parse_file(body).map_err(|e| {
-        let line = e.span().start().line.max(1) as u32;
+        let line = crate::check::line_u32(e.span().start().line.max(1));
         (line, format!("syntax error: {e}"))
     })?;
     if !file.attrs.is_empty() {
@@ -373,7 +372,7 @@ pub fn parse_single_item(body: &str) -> Result<Item, (u32, String)> {
         (Some(it), None) => Ok(it),
         (None, _) => Err((1, "symbol body contains no Rust item".into())),
         (Some(_), Some(second)) => Err((
-            second.span().start().line.max(1) as u32,
+            crate::check::line_u32(second.span().start().line.max(1)),
             "symbol body must contain exactly one top-level Rust item".into(),
         )),
     }
@@ -388,10 +387,10 @@ fn slice(body: &str, s: usize, e: usize) -> &str {
 }
 
 /// Parse exactly one associated item in its impl context.
-pub fn parse_impl_member(body: &str) -> Result<ImplItem, (u32, String)> {
+pub(crate) fn parse_impl_member(body: &str) -> Result<ImplItem, (u32, String)> {
     let item: ImplItem = syn::parse_str(body).map_err(|e| {
         (
-            e.span().start().line.max(1) as u32,
+            crate::check::line_u32(e.span().start().line.max(1)),
             format!("syntax error: {e}"),
         )
     })?;
@@ -429,7 +428,7 @@ fn attrs_surface(body: &str, attrs: &[Attribute]) -> String {
         .join(" ")
 }
 
-fn join_surface(attrs: String, core: String) -> String {
+fn join_surface(attrs: &str, core: String) -> String {
     if attrs.is_empty() {
         core
     } else {
@@ -450,17 +449,17 @@ fn trait_item_surface(body: &str, ti: &TraitItem) -> String {
         TraitItem::Fn(f) => {
             let st = after_attrs(body, &f.attrs, node_start(ti));
             let core = format!("{};", collapse(slice(body, st, node_end(&f.sig))));
-            join_surface(attrs_surface(body, &f.attrs), core)
+            join_surface(&attrs_surface(body, &f.attrs), core)
         }
         TraitItem::Const(c) => {
             let st = after_attrs(body, &c.attrs, node_start(ti));
             let core = format!("{};", collapse(slice(body, st, node_end(&c.ty))));
-            join_surface(attrs_surface(body, &c.attrs), core)
+            join_surface(&attrs_surface(body, &c.attrs), core)
         }
         TraitItem::Type(t) => {
             let st = after_attrs(body, &t.attrs, node_start(ti));
             join_surface(
-                attrs_surface(body, &t.attrs),
+                &attrs_surface(body, &t.attrs),
                 collapse(slice(body, st, node_end(ti))),
             )
         }
@@ -473,24 +472,24 @@ fn impl_item_surface(body: &str, ii: &ImplItem) -> String {
         ImplItem::Fn(f) => {
             let st = after_attrs(body, &f.attrs, node_start(ii));
             let core = format!("{};", collapse(slice(body, st, node_end(&f.sig))));
-            join_surface(attrs_surface(body, &f.attrs), core)
+            join_surface(&attrs_surface(body, &f.attrs), core)
         }
         ImplItem::Const(c) => {
             let st = after_attrs(body, &c.attrs, node_start(ii));
             let core = format!("{};", collapse(slice(body, st, node_end(&c.ty))));
-            join_surface(attrs_surface(body, &c.attrs), core)
+            join_surface(&attrs_surface(body, &c.attrs), core)
         }
         ImplItem::Type(t) => {
             let st = after_attrs(body, &t.attrs, node_start(ii));
             join_surface(
-                attrs_surface(body, &t.attrs),
+                &attrs_surface(body, &t.attrs),
                 collapse(slice(body, st, node_end(ii))),
             )
         }
         ImplItem::Macro(m) => {
             let st = after_attrs(body, &m.attrs, node_start(ii));
             join_surface(
-                attrs_surface(body, &m.attrs),
+                &attrs_surface(body, &m.attrs),
                 collapse(slice(body, st, node_end(ii))),
             )
         }
@@ -498,7 +497,7 @@ fn impl_item_surface(body: &str, ii: &ImplItem) -> String {
     }
 }
 
-pub fn impl_member_info(item: &ImplItem) -> Option<(ItemInfo, &[Attribute])> {
+pub(crate) fn impl_member_info(item: &ImplItem) -> Option<(ItemInfo, &[Attribute])> {
     let (kind, namespace, name, visibility, attrs) = match item {
         ImplItem::Fn(f) => (
             "function",
@@ -542,7 +541,7 @@ pub fn impl_member_info(item: &ImplItem) -> Option<(ItemInfo, &[Attribute])> {
 }
 
 /// Associated item byte ranges relative to the stored parent body.
-pub fn extract_impl_members(body: &str) -> Vec<ImplMember> {
+pub(crate) fn extract_impl_members(body: &str) -> Vec<ImplMember> {
     let Ok(Item::Impl(imp)) = parse_single_item(body) else {
         return Vec::new();
     };
@@ -564,7 +563,7 @@ pub fn extract_impl_members(body: &str) -> Vec<ImplMember> {
 /// [`sace_host::place_children`]: the region between its braces and the byte ranges of its OWN
 /// associated items (the ones [`impl_member_info`] does not extract as child symbols). `None`
 /// when `body` is not exactly one `impl` item.
-pub fn impl_member_layout(body: &str) -> Option<sace_host::MemberLayout> {
+pub(crate) fn impl_member_layout(body: &str) -> Option<sace_host::MemberLayout> {
     let Ok(Item::Impl(imp)) = parse_single_item(body) else {
         return None;
     };
@@ -581,7 +580,7 @@ pub fn impl_member_layout(body: &str) -> Option<sace_host::MemberLayout> {
     })
 }
 
-pub fn impl_member_surface(body: &str, item: &ImplItem) -> String {
+pub(crate) fn impl_member_surface(body: &str, item: &ImplItem) -> String {
     crate::bridges::with_impl_lines(impl_item_surface(body, item), item)
 }
 
@@ -609,7 +608,7 @@ fn item_attrs(item: &Item) -> &[Attribute] {
 /// The syntactic contract of an item (whitespace-normalized source, bodies stripped):
 /// `fn` → signature; `struct`/`enum`/`union`/`type` → full definition; `trait`/`impl` → header +
 /// member signatures; `const`/`static` → `NAME: Type`; inline `mod` → header only.
-pub fn item_surface(body: &str, item: &Item) -> String {
+pub(crate) fn item_surface(body: &str, item: &Item) -> String {
     let attrs = item_attrs(item);
     let st = after_attrs(body, attrs, node_start(item));
     let end = node_end(item);
@@ -652,12 +651,12 @@ pub fn item_surface(body: &str, item: &Item) -> String {
         },
         _ => collapse(slice(body, st, end)),
     };
-    join_surface(attrs_surface(body, attrs), core)
+    join_surface(&attrs_surface(body, attrs), core)
 }
 
 /// Contract surface of a symbol body: its [`item_surface`] plus its boundary lines (see
 /// [`crate::bridges`]); the whitespace-collapsed body when the body is not exactly one item.
-pub fn surface_for(body: &str) -> String {
+pub(crate) fn surface_for(body: &str) -> String {
     match parse_single_item(body) {
         Ok(item) => crate::bridges::with_lines(item_surface(body, &item), &item),
         Err(_) => collapse(body),
@@ -668,7 +667,7 @@ pub fn surface_for(body: &str) -> String {
 /// `//!` docs of an inline module): one line per source line, the common indentation and the
 /// `*` decoration of block comments removed, surrounding blank lines trimmed. Non-literal docs
 /// (`#[doc = include_str!(..)]`, `#[doc(hidden)]`) are skipped.
-pub fn doc_of(attrs: &[Attribute]) -> String {
+pub(crate) fn doc_of(attrs: &[Attribute]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for a in attrs {
         if !a.path().is_ident("doc") {
@@ -721,7 +720,7 @@ pub fn doc_of(attrs: &[Attribute]) -> String {
 }
 
 /// [`doc_of`] a symbol body (empty when the body is not exactly one item).
-pub fn doc_for(body: &str) -> String {
+pub(crate) fn doc_for(body: &str) -> String {
     parse_single_item(body)
         .map(|item| doc_of(item_attrs(&item)))
         .unwrap_or_default()

@@ -16,8 +16,17 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+pub(crate) fn main() -> ExitCode {
+    // The in-process Rust adapter's direct-`rustc` engine runs THIS executable as Cargo's
+    // `RUSTC_WRAPPER` for flag capture: answer that before any argument parsing or runtime.
+    if let Some(code) = sace_adapter_rs::rustc_wrapper_entry() {
+        std::process::exit(code);
+    }
+    serve_main()
+}
+
 #[tokio::main]
-pub(crate) async fn main() -> ExitCode {
+async fn serve_main() -> ExitCode {
     sace_server::tls::install_crypto_provider();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let raw = if raw.first().is_some_and(|arg| arg == "server") {

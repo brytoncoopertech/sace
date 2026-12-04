@@ -275,6 +275,7 @@ impl LanguageAdapter for MarkdownOverlay {
                     ));
                     let inner_hints = sace_engine::ValidationHints {
                         direct_packages_only: hints.direct_packages_only && md.is_empty(),
+                        advisory: hints.advisory,
                     };
                     if let Err(d) = inner.validate_scoped_with_hints(&view, &code, inner_hints) {
                         diags.extend(d);

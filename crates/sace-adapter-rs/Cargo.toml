@@ -1,0 +1,23 @@
+[package]
+name = "sace-adapter-rs"
+description = "SACE built-in in-process Rust language adapter (syn parsing + real `cargo check` validation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sace-adapter-stdio.workspace = true
+sace-engine.workspace = true
+sace-host.workspace = true
+sace-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+syn = { version = "3", features = ["full", "extra-traits", "visit", "parsing", "printing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+
+[lints]
+workspace = true

@@ -24,10 +24,10 @@ const SQL_START: &[&str] = &[
 ];
 
 /// Prefixes of the boundary lines inside a contract surface.
-pub const LINE_PREFIXES: [&str; 2] = ["provides ", "consumes "];
+pub(crate) const LINE_PREFIXES: [&str; 2] = ["provides ", "consumes "];
 
 /// `surface` without its boundary lines (the native Rust face).
-pub fn strip_lines(surface: &str) -> String {
+pub(crate) fn strip_lines(surface: &str) -> String {
     surface
         .split('\n')
         .filter(|l| !LINE_PREFIXES.iter().any(|p| l.starts_with(p)))
@@ -36,7 +36,7 @@ pub fn strip_lines(surface: &str) -> String {
 }
 
 /// `native` followed by one line per boundary key of `item` (sorted).
-pub fn with_lines(native: String, item: &Item) -> String {
+pub(crate) fn with_lines(native: String, item: &Item) -> String {
     let lines = boundary_lines(item);
     if lines.is_empty() {
         native
@@ -46,7 +46,7 @@ pub fn with_lines(native: String, item: &Item) -> String {
 }
 
 /// Append boundary keys detected inside an associated item.
-pub fn with_impl_lines(native: String, item: &syn::ImplItem) -> String {
+pub(crate) fn with_impl_lines(native: String, item: &syn::ImplItem) -> String {
     let mut visitor = Facts::default();
     visitor.visit_impl_item(item);
     if visitor.lines.is_empty() {
@@ -58,7 +58,7 @@ pub fn with_impl_lines(native: String, item: &syn::ImplItem) -> String {
 }
 
 /// Sorted `provides` / `consumes` lines of `item`.
-pub fn boundary_lines(item: &Item) -> Vec<String> {
+pub(crate) fn boundary_lines(item: &Item) -> Vec<String> {
     let mut v = Facts::default();
     v.visit_item(item);
     v.lines.into_iter().collect()
@@ -107,7 +107,7 @@ fn sql_ident(raw: &str) -> Option<String> {
 
 /// `sql:table:` keys of one SQL statement text (the rules of
 /// `sace_engine::bridges::sql_tables_of_statement`).
-pub fn sql_tables(sql: &str) -> BTreeSet<String> {
+pub(crate) fn sql_tables(sql: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let first = sql
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '(' | ')' | ','))
@@ -245,8 +245,8 @@ impl Facts {
         }
     }
 
-    fn env(&mut self, name: Option<String>) {
-        if let Some(k) = name.as_deref().and_then(env_key) {
+    fn env(&mut self, name: Option<&str>) {
+        if let Some(k) = name.and_then(env_key) {
             self.lines.insert(format!("consumes {k}"));
         }
     }
@@ -262,10 +262,10 @@ impl<'ast> Visit<'ast> for Facts {
     /// Route attributes (`#[get("/p")]`, `#[route("/p", method = "POST")]`); doc comments and
     /// other attributes are never read as SQL.
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        let Some(last) = attr.path().segments.last().map(|s| s.ident.to_string()) else {
+        let Some(verb) = attr.path().segments.last().map(|s| s.ident.to_string()) else {
             return;
         };
-        if !(VERBS.contains(&last.as_str()) || last == "route") {
+        if !(VERBS.contains(&verb.as_str()) || verb == "route") {
             return;
         }
         let syn::Meta::List(list) = &attr.meta else {
@@ -276,7 +276,7 @@ impl<'ast> Visit<'ast> for Facts {
         let Some(path) = strings.first() else {
             return;
         };
-        if last == "route" {
+        if verb == "route" {
             let methods: Vec<&String> = strings
                 .iter()
                 .skip(1)
@@ -289,7 +289,7 @@ impl<'ast> Visit<'ast> for Facts {
                 self.route(m, path);
             }
         } else {
-            self.route(&last, path);
+            self.route(&verb, path);
         }
     }
 
@@ -298,7 +298,7 @@ impl<'ast> Visit<'ast> for Facts {
         let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
         match tail.as_slice() {
             [.., "env" | "dotenvy" | "dotenv", "var" | "var_os"] => {
-                self.env(first_str_arg(&call.args));
+                self.env(first_str_arg(&call.args).as_deref());
             }
             [.., "resource"] => {
                 if let Some(p) = first_str_arg(&call.args) {
@@ -338,7 +338,7 @@ impl<'ast> Visit<'ast> for Facts {
         let mut strings = Vec::new();
         token_strings(mac.tokens.clone(), &mut strings);
         if matches!(name.as_str(), "env" | "option_env") {
-            self.env(strings.first().cloned());
+            self.env(strings.first().map(String::as_str));
             return;
         }
         for s in &strings {

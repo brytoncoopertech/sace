@@ -30,6 +30,9 @@ pub enum Wiring {
     TypeScript,
     /// `sace-adapter-py` (`PyAdapter`).
     Python,
+    /// `sace-adapter-rs` (`RustAdapter`, rooted at the repo, with a private Cargo scratch /
+    /// target pair per router slot: guard, fast lane and every compiler-pool worker).
+    Rust,
     /// `sace-adapter-sfc`: one route per dialect (`vue`, `svelte`, `astro`) not configured
     /// explicitly.
     Sfc,
@@ -250,7 +253,9 @@ pub const CATALOG: &[BuiltinAdapterSpec] = &[
         language: "rust",
         extensions: &["rs"],
         detection: Detection::OnExtensions,
-        builtin: None,
+        // In process by default (#281); `rust=<sace-adapter-rs path>` still runs the packaged
+        // stdio sidecar.
+        builtin: Some(Wiring::Rust),
         sidecar: Some(SidecarLauncher {
             executable: "sace-adapter-rs",
             script: None,

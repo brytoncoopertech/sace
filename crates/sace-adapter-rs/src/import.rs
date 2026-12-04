@@ -1,6 +1,6 @@
 //! `import_repo` / `import_files`: walk `.rs` files, extract symbols, resolve refs, hash.
 
-use crate::check::CheckState;
+use crate::check::MetaCache;
 use crate::extract::{ImplMember, RawFile, extract_file, sanitize, surface_for};
 use crate::model::{Container, Contract, Snapshot, SymbolVersion, sha256_hex};
 use crate::resolve::CrateIndex;
@@ -9,7 +9,18 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const LANGUAGE: &str = "rust";
+pub(crate) const LANGUAGE: &str = "rust";
+
+/// Whether `path` names a Rust source file. Exactly `.rs`: Cargo and rustc never treat
+/// `.RS` (or any other spelling) as a Rust module, so the comparison is deliberately
+/// case-sensitive.
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Cargo and rustc only load lowercase `.rs` files as Rust modules"
+)]
+pub(crate) fn is_rs_path(path: &str) -> bool {
+    path.ends_with(".rs")
+}
 
 /// Directory names skipped when they are NOT known to git: build output and vendored trees.
 /// `target` is only skipped when it really is Cargo build output ([`is_build_output_dir`]), so a
@@ -37,7 +48,7 @@ fn user_excluded_dirs() -> BTreeSet<String> {
 /// Is `dir` (a directory named `target`, or any directory) Cargo build output rather than source?
 /// Cargo writes `CACHEDIR.TAG` and `.rustc_info.json` into every target dir it creates; `debug/`
 /// / `release/` profiles and a sibling `Cargo.toml` identify older or partial ones.
-pub fn is_build_output_dir(dir: &Path) -> bool {
+pub(crate) fn is_build_output_dir(dir: &Path) -> bool {
     dir.join("CACHEDIR.TAG").is_file()
         || dir.join(".rustc_info.json").is_file()
         || dir.join("debug").is_dir()
@@ -47,7 +58,7 @@ pub fn is_build_output_dir(dir: &Path) -> bool {
 
 /// Should a directory found by a filesystem walk (no git information) be skipped? Dot-dirs,
 /// `SACE_EXCLUDE`, the default skip names, and `target` only when it is build output.
-pub fn skip_walked_dir(dir: &Path, name: &str, user: &BTreeSet<String>) -> bool {
+pub(crate) fn skip_walked_dir(dir: &Path, name: &str, user: &BTreeSet<String>) -> bool {
     if name.starts_with('.') || user.contains(name) {
         return true;
     }
@@ -71,7 +82,7 @@ fn respect_gitignore() -> bool {
 
 /// What git knows under `root`, as `root`-relative `/` paths.
 #[derive(Debug, Default)]
-pub struct GitFiles {
+pub(crate) struct GitFiles {
     /// `git ls-files --cached`: tracked (including tracked files a `.gitignore` re-includes or
     /// that were force-added under an ignored directory such as `**/target/`). May list files
     /// deleted from the working tree.
@@ -82,7 +93,7 @@ pub struct GitFiles {
 
 /// [`GitFiles`] of `root`, or `None` when `root` is not in a git worktree, git fails, gitignore
 /// support is off, or git lists nothing (e.g. `root` itself is ignored by an enclosing repo).
-pub fn git_files(root: &Path) -> Option<GitFiles> {
+pub(crate) fn git_files(root: &Path) -> Option<GitFiles> {
     if !respect_gitignore() {
         return None;
     }
@@ -100,7 +111,7 @@ pub fn git_files(root: &Path) -> Option<GitFiles> {
 /// Should an UNTRACKED (but not ignored) `rel` path be skipped by the default name rules? Git
 /// has not ignored it, but a repo without a `target/` ignore rule would otherwise flood us with
 /// build output.
-pub fn untracked_in_skipped_dir(root: &Path, rel: &str) -> bool {
+pub(crate) fn untracked_in_skipped_dir(root: &Path, rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let Some((_, dirs)) = parts.split_last() else {
         return true;
@@ -126,7 +137,7 @@ pub fn untracked_in_skipped_dir(root: &Path, rel: &str) -> bool {
 /// `SACE_EXCLUDE` apply), untracked-but-not-ignored files additionally skip the default build /
 /// vendor directories. Outside git, a recursive walk skips dot-dirs, `SACE_EXCLUDE`, the default
 /// names, and `target/` directories that are Cargo build output.
-pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
     let user = user_excluded_dirs();
     if let Some(git) = git_files(root) {
         let safe = sace_host::WorkspaceDiscovery::new(root);
@@ -135,7 +146,7 @@ pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
             let Some((file, dirs)) = parts.split_last() else {
                 return false;
             };
-            file.ends_with(".rs")
+            is_rs_path(file)
                 && !dirs.iter().any(|d| d.starts_with('.') || user.contains(*d))
                 && (tracked || !untracked_in_skipped_dir(root, rel))
                 // `--cached` also lists files deleted from the working tree; symlinks and files
@@ -152,7 +163,7 @@ pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
         return Ok(out.into_iter().collect());
     }
     sace_host::WorkspaceDiscovery::new(root)
-        .select(|rel| rel.ends_with(".rs"))
+        .select(is_rs_path)
         .git(false)
         .root_gitignore(false)
         .skip_dir_if(|dir, rel| skip_walked_dir(dir, rel.rsplit('/').next().unwrap_or(rel), &user))
@@ -182,11 +193,11 @@ fn unique_id(taken: &mut BTreeSet<String>, candidates: &[String], salt: &str) ->
 
 /// Build a full snapshot from in-memory `(path_meta, source)` files.
 #[cfg(test)]
-pub fn build_snapshot(files: &[(String, String)]) -> Snapshot {
+pub(crate) fn build_snapshot(files: &[(String, String)]) -> Snapshot {
     build_snapshot_in(files, None)
 }
 
-pub fn read_files(root: &Path, rels: &[String]) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn read_files(root: &Path, rels: &[String]) -> Result<Vec<(String, String)>, String> {
     rels.iter()
         .map(|rel| {
             let p = root.join(rel);
@@ -198,12 +209,12 @@ pub fn read_files(root: &Path, rels: &[String]) -> Result<Vec<(String, String)>,
 }
 
 #[cfg(test)]
-pub fn import_repo(root: &Path) -> Result<Snapshot, String> {
-    import_repo_cached(root, &mut CheckState::default())
+pub(crate) fn import_repo(root: &Path) -> Result<Snapshot, String> {
+    import_repo_cached(root, &mut MetaCache::default())
 }
 
 /// [`import_repo`] reusing the sidecar's `cargo metadata` cache.
-pub fn import_repo_cached(root: &Path, state: &mut CheckState) -> Result<Snapshot, String> {
+pub(crate) fn import_repo_cached(root: &Path, state: &mut MetaCache) -> Result<Snapshot, String> {
     let rels = walk_rs_files(root)?;
     Ok(build_snapshot_scoped(
         &read_files(root, &rels)?,
@@ -216,8 +227,8 @@ pub fn import_repo_cached(root: &Path, state: &mut CheckState) -> Result<Snapsho
 /// Incremental import for `sync_from_git`: exactly [`import_repo`] restricted to the containers
 /// of `wanted` (ids, refs, `dep_order` and hashes included).
 #[cfg(test)]
-pub fn import_files(root: &Path, wanted: &[String]) -> Result<Snapshot, String> {
-    import_files_cached(root, wanted, &mut CheckState::default())
+pub(crate) fn import_files(root: &Path, wanted: &[String]) -> Result<Snapshot, String> {
+    import_files_cached(root, wanted, &mut MetaCache::default())
 }
 
 /// [`import_files`] reusing the sidecar's `cargo metadata` cache.
@@ -227,10 +238,10 @@ pub fn import_files(root: &Path, wanted: &[String]) -> Result<Snapshot, String> 
 /// items to a type), so every walked file is still extracted, in parallel. Only the per-symbol
 /// work whose result the caller would drop is skipped: refs, `dep_order` and hashes of the
 /// containers outside `wanted`.
-pub fn import_files_cached(
+pub(crate) fn import_files_cached(
     root: &Path,
     wanted: &[String],
-    state: &mut CheckState,
+    state: &mut MetaCache,
 ) -> Result<Snapshot, String> {
     let wanted: BTreeSet<String> = wanted
         .iter()
@@ -410,12 +421,12 @@ fn parse_files(files: &[(String, String)]) -> Vec<ParsedFile> {
 /// within the file ([`build_snapshot_in`] with no root) and the non-git walk filters apply: a
 /// non-`.rs` path, or one under a dot-dir, a `SACE_EXCLUDE` dir or a default skip dir, imports
 /// nothing (a lone scratch `target/` is not Cargo build output, so it is still imported).
-pub fn parse_in_memory(rel: &str, src: &str) -> Snapshot {
+pub(crate) fn parse_in_memory(rel: &str, src: &str) -> Snapshot {
     let rel = rel.trim_start_matches("./").replace('\\', "/");
     let user = user_excluded_dirs();
     let parts: Vec<&str> = rel.split('/').collect();
     let walked = parts.split_last().is_some_and(|(file, dirs)| {
-        file.ends_with(".rs")
+        is_rs_path(file)
             && !dirs.iter().any(|d| {
                 d.is_empty()
                     || d.starts_with('.')
@@ -435,8 +446,8 @@ pub fn parse_in_memory(rel: &str, src: &str) -> Snapshot {
     build_snapshot_in(&[(rel, src.to_string())], None)
 }
 
-pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Snapshot {
-    build_snapshot_scoped(files, root, None, &mut CheckState::default())
+pub(crate) fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Snapshot {
+    build_snapshot_scoped(files, root, None, &mut MetaCache::default())
 }
 
 /// [`build_snapshot_in`] keeping only the containers whose path is in `keep` (all when `None`).
@@ -446,7 +457,7 @@ fn build_snapshot_scoped(
     files: &[(String, String)],
     root: Option<&Path>,
     keep: Option<&BTreeSet<String>>,
-    state: &mut CheckState,
+    state: &mut MetaCache,
 ) -> Snapshot {
     let mut symbols = BTreeMap::new();
     let mut containers = BTreeMap::new();
@@ -509,6 +520,7 @@ fn build_snapshot_scoped(
                 meta_commit: String::new(),
                 last_commit: String::new(),
                 sym_ver: 0,
+                source_line: None,
             };
             members.push(sid.clone());
             if let Some(split) = split {
@@ -714,6 +726,7 @@ mod tests {
     /// re-exports, globs, `mod` trees, an integration test and colliding id slugs.
     #[test]
     fn import_files_equals_the_restricted_full_import() {
+        use crate::model::EdgeKind::{Calls, References};
         let root = scratch("import-files-differential");
         write_cross_crate_workspace(&root);
         let full = import_repo(&root).unwrap();
@@ -751,7 +764,6 @@ mod tests {
                 from.refs
             );
         };
-        use crate::model::EdgeKind::{Calls, References};
         let scale = find("crates/lib_a/src/inner.rs", "scale");
         edge(find(app, "total"), scale, Calls);
         edge(find(app, "glob_total"), scale, Calls);

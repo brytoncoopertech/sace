@@ -4,7 +4,8 @@
 
 use crate::{McpServer, str_param, tx_param};
 use sace_engine::{
-    CommitEngine, ContainerMoveRequest, LanguageAdapter, MemberIndex, MovePlan, ObjectStore,
+    CommitEngine, ContainerMoveRequest, DeferValidation, LanguageAdapter, MemberIndex, MovePlan,
+    ObjectStore,
 };
 use sace_model::{Container, Diagnostic, Snapshot};
 use serde_json::{Value, json};
@@ -51,7 +52,7 @@ impl McpServer {
             }
         });
         json!([
-            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the adapter plans new paths + headers and every caller's rewritten imports / bodies; unless dry_run=true, all of it is staged in tx_id all-or-nothing. Returns the plan incl. advisory external_file_edits, dynamic_string_warnings, runtime_persistence_warnings to review before commit", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" } } } },
+            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the adapter plans new paths + headers and every caller's rewritten imports / bodies; unless dry_run=true, all of it is staged in tx_id all-or-nothing. Returns the plan incl. advisory external_file_edits, dynamic_string_warnings, runtime_persistence_warnings to review before commit. Checked at commit / preview_tx; validate: true also checks now", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" }, "validate": { "type": "boolean", "default": false } } } },
             { "name": "plan_move_containers", "description": "Dry run of move_containers against tx_id's base + staged edits; stages nothing", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves } } }
         ])
     }
@@ -71,6 +72,10 @@ impl McpServer {
                 .get("dry_run")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let validate = match params.get("validate") {
+            None | Some(Value::Null) => false,
+            Some(value) => value.as_bool().ok_or("`validate` must be a boolean")?,
+        };
         let moves = parse_moves(params)?;
         let tx = self
             .commit_engine
@@ -109,7 +114,14 @@ impl McpServer {
             .commit_engine
             .checkpoint_tx(tx_id)
             .map_err(|e| e.to_string())?;
-        let applied = self.apply_move_plan(store, adapter, tx_id, &overlay, &plan, failure_detail);
+        // Every step stages through `DeferValidation` (#281): re-analysed and admitted by the
+        // full repository policy as before, but never a per-symbol compiler run (a 44-crate
+        // move ran one `cargo check` per moved symbol). The finished move is checked once
+        // below only on `validate: true`; `commit` / `preview_tx` always check it.
+        let staging = DeferValidation(adapter);
+        let applied = self.apply_move_plan(store, &staging, tx_id, &overlay, &plan, failure_detail);
+        // The whole language slice is not needed past staging: never hold it across a check.
+        drop(overlay);
         let staged = match applied {
             Ok(staged) => staged,
             Err(e) => {
@@ -117,15 +129,19 @@ impl McpServer {
                 return Err(format!("move_containers rolled back: {e}"));
             }
         };
-        // What a `commit` would report now (intermediate per-step diagnostics see half moves).
-        let diags = self
-            .commit_engine
-            .validate_staged(store, adapter, tx_id)
-            .map_err(|e| e.to_string())?;
+        // What a `commit` would report now (intermediate per-step states see half moves).
+        let diags = if validate {
+            self.commit_engine
+                .validate_staged(store, adapter, tx_id)
+                .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
         let mut out = json!({
             "dry_run": false,
             "staged": true,
             "plan": plan,
+            "validated": validate,
             "advisory_diagnostics": diags,
         });
         if let (Value::Object(o), Value::Object(s)) = (&mut out, staged) {

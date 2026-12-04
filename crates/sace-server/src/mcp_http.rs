@@ -1264,37 +1264,82 @@ fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, respon
 struct PreparedCall {
     tool: String,
     args: Value,
-    fingerprint: String,
-    scope: Option<IdempotencyScope>,
+    /// The `Idempotency-Key` claim, if the call sent one: released if this call is dropped
+    /// unsettled.
+    claim: Option<ClaimGuard>,
     /// The JSON-RPC message the backend executes.
     msg: Value,
     started_ms: u64,
     metric: Option<MetricEvent>,
 }
 
-/// Drop the claim on `scope` (no reply was produced: a retry must execute).
-fn abandon_idempotent<E>(ctx: &CallCtx<E>, scope: &IdempotencyScope, fingerprint: &str) {
-    match ctx.backend.idempotency_log() {
-        Some(log) => log.abandon(&scope.1, &durable_idempotency_key(scope), fingerprint),
-        None => ctx.table.abandon_idempotent(scope),
+/// The `Idempotency-Key` claim a [`PreparedCall`] holds (#284). [`finish_tool_call`] settles
+/// it explicitly. If it is dropped unsettled (a panic, an early return or a cancelled task
+/// between [`prepare_tool_call`] and [`finish_tool_call`]), it is ABANDONED, so a retry
+/// executes instead of meeting a key stuck `InFlight` (409) until the retention prune.
+struct ClaimGuard {
+    scope: IdempotencyScope,
+    fingerprint: String,
+    backend: Arc<dyn McpBackend>,
+    table: Arc<SessionTable>,
+    settled: bool,
+}
+
+impl ClaimGuard {
+    fn new(
+        backend: Arc<dyn McpBackend>,
+        table: Arc<SessionTable>,
+        scope: IdempotencyScope,
+        fingerprint: String,
+    ) -> Self {
+        Self {
+            scope,
+            fingerprint,
+            backend,
+            table,
+            settled: false,
+        }
+    }
+
+    /// Record the final `reply` (durable log, else RAM): a retry replays it.
+    fn finish(mut self, reply: &Value) {
+        match self.backend.idempotency_log() {
+            Some(log) => log.finish(
+                &self.scope.1,
+                &durable_idempotency_key(&self.scope),
+                &self.fingerprint,
+                reply,
+            ),
+            None => self
+                .table
+                .finish_idempotent(&self.scope, &self.fingerprint, reply),
+        }
+        self.settled = true;
+    }
+
+    /// Drop the claim (no final reply was produced): a retry must execute.
+    fn abandon(mut self) {
+        self.release();
+        self.settled = true;
+    }
+
+    fn release(&self) {
+        match self.backend.idempotency_log() {
+            Some(log) => log.abandon(
+                &self.scope.1,
+                &durable_idempotency_key(&self.scope),
+                &self.fingerprint,
+            ),
+            None => self.table.abandon_idempotent(&self.scope),
+        }
     }
 }
 
-/// Record the final `reply` of a claimed `scope` (durable log, else RAM).
-fn finish_idempotent<E>(
-    ctx: &CallCtx<E>,
-    scope: &IdempotencyScope,
-    fingerprint: &str,
-    reply: &Value,
-) {
-    match ctx.backend.idempotency_log() {
-        Some(log) => log.finish(
-            &scope.1,
-            &durable_idempotency_key(scope),
-            fingerprint,
-            reply,
-        ),
-        None => ctx.table.finish_idempotent(scope, fingerprint, reply),
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.release();
+        }
     }
 }
 
@@ -1482,6 +1527,15 @@ fn prepare_tool_call<E: McpEnv>(
             }
         }
     }
+    // From here on every early return (or panic) releases the fresh claim.
+    let claim = scope.map(|scope| {
+        ClaimGuard::new(
+            Arc::clone(&ctx.backend),
+            Arc::clone(&ctx.table),
+            scope,
+            fingerprint,
+        )
+    });
     // Ownership is checked after the idempotency lookup: a replayed `commit` must return its
     // recorded reply even though the original call already released the tx.
     let tx = if tool == "sgp" {
@@ -1522,8 +1576,8 @@ fn prepare_tool_call<E: McpEnv>(
             },
         };
         if let Some(refusal) = refusal {
-            if let Some(scope) = &scope {
-                abandon_idempotent(ctx, scope, &fingerprint);
+            if let Some(claim) = claim {
+                claim.abandon();
             }
             return Err(refusal);
         }
@@ -1537,8 +1591,7 @@ fn prepare_tool_call<E: McpEnv>(
     Ok(PreparedCall {
         tool: tool.to_string(),
         args,
-        fingerprint,
-        scope,
+        claim,
         msg,
         started_ms: ctx.env.now_ms(),
         metric: None,
@@ -1629,15 +1682,14 @@ fn finish_tool_call<E: McpEnv>(
     let PreparedCall {
         tool,
         args,
-        fingerprint,
-        scope,
+        claim,
         msg,
         started_ms,
         metric,
     } = call;
     let Some(reply) = reply else {
-        if let Some(scope) = &scope {
-            abandon_idempotent(ctx, scope, &fingerprint);
+        if let Some(claim) = claim {
+            claim.abandon();
         }
         let reply = rpc_error(
             msg.get("id").cloned().unwrap_or(Value::Null),
@@ -1668,21 +1720,42 @@ fn finish_tool_call<E: McpEnv>(
             // The tx is gone for good: stop treating it as owned by this session.
             ctx.table.release_tx(&ctx.repo_id, tx_id);
         }
-        if let Some(scope) = &scope {
+        if let Some(claim) = claim {
             if code == rpc_code::LEASE_EXPIRED {
                 // Final: a retry of the same request gets the same answer.
-                finish_idempotent(ctx, scope, &fingerprint, &reply);
+                claim.finish(&reply);
             } else {
                 // Transient (busy / overloaded): the retry must really execute.
-                abandon_idempotent(ctx, scope, &fingerprint);
+                claim.abandon();
             }
         }
         return Dispatch::Refused(status, reply);
     }
-    if let Some(scope) = &scope {
-        finish_idempotent(ctx, scope, &fingerprint, &reply);
+    if let Some(claim) = claim {
+        claim.finish(&reply);
     }
     Dispatch::Reply(reply)
+}
+
+/// [`finish_tool_call`] on a blocking thread (#284): settling writes the durable `SQLite`
+/// idempotency log (with a bounded `SQLITE_BUSY` retry), which must never stall a Tokio
+/// worker. If it panics, the claim is still released (its [`ClaimGuard`] drops unsettled).
+async fn finish_tool_call_blocking<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    call: PreparedCall,
+    reply: Option<Value>,
+) -> Dispatch {
+    let id = call.msg.get("id").cloned().unwrap_or(Value::Null);
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || finish_tool_call(&ctx, call, reply))
+        .await
+        .unwrap_or_else(|_| {
+            Dispatch::Reply(rpc_error(
+                id,
+                rpc_code::INTERNAL_ERROR,
+                "could not finish tool call",
+            ))
+        })
 }
 
 /// Apply the same role, identity, session ownership and completion rules as a direct call.
@@ -1803,7 +1876,7 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
                 .await
                 .ok()
                 .flatten();
-        let answer = finish_tool_call(&ctx, call, reply);
+        let answer = finish_tool_call_blocking(&ctx, call, reply).await;
         log_rpc(&ctx.repo_id, labels, &answer, started, false);
         answer
     })
@@ -2165,7 +2238,7 @@ fn stream_tool_call<E: McpEnv>(
                 }
             }
         };
-        let answer = finish_tool_call(&ctx, call, reply);
+        let answer = finish_tool_call_blocking(&ctx, call, reply).await;
         log_rpc(&ctx.repo_id, labels, &answer, requested_at, true);
         let answer = match answer {
             Dispatch::Reply(reply) | Dispatch::Refused(_, reply) => reply,
@@ -2526,6 +2599,77 @@ mod tests {
         Arc::new(MemBackend {
             state: Mutex::new((McpServer::new(2, 10), store)),
         })
+    }
+
+    /// #284: an `Idempotency-Key` claim dropped unsettled (a panic or early return between
+    /// `prepare_tool_call` and `finish_tool_call`) is released, so a retry executes instead of
+    /// meeting `409 InFlight`; a finished claim replays and its drop releases nothing.
+    #[test]
+    fn an_unsettled_idempotency_claim_is_released_on_drop() {
+        use super::{ClaimGuard, IdempotencyClaim, SessionTable};
+        let backend: Arc<dyn McpBackend> = seeded_mem_backend();
+        let table = Arc::new(SessionTable::new());
+        let guard = |scope: &(String, String, String)| {
+            assert!(matches!(
+                table.claim_idempotent(scope, "fp"),
+                IdempotencyClaim::Fresh
+            ));
+            ClaimGuard::new(
+                Arc::clone(&backend),
+                Arc::clone(&table),
+                scope.clone(),
+                "fp".into(),
+            )
+        };
+        let scope = |key: &str| {
+            (
+                REPO.to_string(),
+                "agent".to_string(),
+                format!("s\u{1f}{key}"),
+            )
+        };
+
+        let dropped = scope("dropped");
+        {
+            let _claim = guard(&dropped);
+            assert!(matches!(
+                table.claim_idempotent(&dropped, "fp"),
+                IdempotencyClaim::InFlight
+            ));
+        }
+        assert!(
+            matches!(
+                table.claim_idempotent(&dropped, "fp"),
+                IdempotencyClaim::Fresh
+            ),
+            "an unsettled claim must not stay in flight"
+        );
+
+        let panicked = scope("panicked");
+        let claim = guard(&panicked);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _claim = claim;
+            panic!("tool call panicked before finish_tool_call");
+        }));
+        assert!(outcome.is_err());
+        assert!(matches!(
+            table.claim_idempotent(&panicked, "fp"),
+            IdempotencyClaim::Fresh
+        ));
+
+        let finished = scope("finished");
+        guard(&finished).finish(&json!({ "jsonrpc": "2.0", "result": 1 }));
+        assert!(matches!(
+            table.claim_idempotent(&finished, "fp"),
+            IdempotencyClaim::Replay(_)
+        ));
+
+        let abandoned = scope("abandoned");
+        guard(&abandoned).abandon();
+        assert!(matches!(
+            table.claim_idempotent(&abandoned, "fp"),
+            IdempotencyClaim::Fresh
+        ));
     }
 
     #[derive(Clone)]

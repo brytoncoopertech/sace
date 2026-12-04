@@ -2,66 +2,31 @@
 //! leaves its normal module directory, using `#[path]` to express the new physical layout.
 
 use crate::model::Snapshot;
+use crate::model::SnapshotExt as _;
 use crate::resolve::{ModKey, flatten_use, manifest_lib_name, module_key_for_path};
 use proc_macro2::Span;
-use serde::{Deserialize, Serialize};
+use sace_engine::{
+    ContainerMoveRequest, ContainerRename, DynamicStringWarning, ExternalFileEdit, FileRewrite,
+    MovePlan, SymbolRewrite,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-#[derive(Deserialize)]
-pub struct MoveRequest {
-    from_path: String,
-    to_path: String,
-}
+/// One move request (`from_path` may be a directory prefix).
+type MoveRequest = ContainerMoveRequest;
+/// The plan handed back to the engine.
+type Plan = MovePlan;
+type Rename = ContainerRename;
+type Rewrite = FileRewrite;
+type ExternalEdit = ExternalFileEdit;
+type Warning = DynamicStringWarning;
 
-#[derive(Default, Serialize)]
-pub struct Plan {
-    container_renames: Vec<Rename>,
-    file_rewrites: Vec<Rewrite>,
-    symbol_names: BTreeMap<String, String>,
-    external_file_edits: Vec<ExternalEdit>,
-    dynamic_string_warnings: Vec<Warning>,
-}
-
-#[derive(Serialize)]
-struct Rename {
-    from_path: String,
-    to_path: String,
-    external_imports: Option<Vec<String>>,
-    symbol_rewrites: Vec<SymbolRewrite>,
-}
-
-#[derive(Serialize)]
-struct Rewrite {
-    path: String,
-    external_imports: Option<Vec<String>>,
-    symbol_rewrites: Vec<SymbolRewrite>,
-}
-
-#[derive(Serialize)]
-struct SymbolRewrite {
-    symbol_id: String,
-    body: String,
-}
-
-#[derive(Serialize)]
-struct ExternalEdit {
-    path: String,
-    line: usize,
-    before: String,
-    after: String,
-    reason: &'static str,
-}
-
-#[derive(Serialize)]
-struct Warning {
-    path: String,
-    line: usize,
-    snippet: String,
-    reason: &'static str,
+/// A 1-based source line as the plan's `u32` line field (saturating).
+fn line_u32(line: usize) -> u32 {
+    u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 fn normal_path(path: &str) -> Result<&str, String> {
@@ -100,7 +65,7 @@ fn expand(
             return Err(format!("no Rust container at or under `{from}`"));
         }
         for (old, new) in expanded {
-            if !old.ends_with(".rs") || !new.ends_with(".rs") {
+            if !crate::import::is_rs_path(old) || !crate::import::is_rs_path(&new) {
                 return Err(format!("Rust moves require .rs files: `{old}` -> `{new}`"));
             }
             if paths.contains(new.as_str()) || !destinations.insert(new.clone()) {
@@ -463,9 +428,9 @@ impl Source<'_> {
     fn warn(&mut self, span: Span, snippet: String, reason: &'static str) {
         self.warnings.push(Warning {
             path: self.path.to_string(),
-            line: span.start().line,
+            line: line_u32(span.start().line),
             snippet,
-            reason,
+            reason: reason.to_owned(),
         });
     }
 
@@ -745,15 +710,15 @@ fn manifest_edits(root: Option<&Path>, renames: &BTreeMap<String, String>) -> Ve
                 let offset = line.len() - line.trim_start().len() + key.len() + 1;
                 edits.push(ExternalEdit {
                     path: path.clone(),
-                    line: i + 1,
+                    line: line_u32(i + 1),
                     before: line.to_string(),
                     after: format!(
                         "{}{}{}",
-                        &line[..offset + start + 1],
+                        &line[..=(offset + start)],
                         relative(dir, new),
                         &value[end..]
                     ),
-                    reason: "Cargo target source file moved",
+                    reason: "Cargo target source file moved".to_owned(),
                 });
             }
         }
@@ -771,6 +736,66 @@ fn literal_bounds(value: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Identifiers a source text must mention for [`rewrite`] to change it or warn about it,
+/// provided its own file keeps its path, module key and `#[path]` explicitness (#281).
+///
+/// Sound by construction: a rewritten path resolves to a moved module key whose last segment
+/// the text spells (the key cannot be an ancestor of an unmoved, re-keyed-nowhere file); a
+/// rewritten `mod` declaration names its moved target; `#[path]` and `include*!` targets only
+/// change inside `path` attributes and `include*!` macros. Everything else is skipped without
+/// a `syn` parse, which on a large workspace is most of the planner's time.
+struct Prefilter {
+    idents: BTreeSet<String>,
+}
+
+impl Prefilter {
+    fn new(workspace: &Workspace<'_>) -> Self {
+        let unraw = |name: &str| name.strip_prefix("r#").unwrap_or(name).to_string();
+        let mut idents: BTreeSet<String> = ["include", "include_str", "include_bytes", "path"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        idents.extend(
+            workspace
+                .modules
+                .keys()
+                .filter_map(|old| old.path.last())
+                .map(|name| unraw(name)),
+        );
+        idents.extend(
+            workspace
+                .renames
+                .keys()
+                .filter_map(|from| workspace.parents.get(from))
+                .map(|decl| unraw(&decl.old_name)),
+        );
+        Self { idents }
+    }
+
+    /// Whether `rewrite` must parse `text` of the unmoved file `path` keyed `keys`.
+    fn must_parse(
+        &self,
+        workspace: &Workspace<'_>,
+        path: &str,
+        keys: &(ModKey, ModKey),
+        text: &str,
+    ) -> bool {
+        workspace.renames.contains_key(path)
+            || keys.0 != keys.1
+            || workspace.old_explicit_path.contains(path)
+                != workspace.new_explicit_path.contains(path)
+            || text
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| self.idents.contains(word))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `syn::parse_file` calls made by [`rewrite`] on this thread (tests only).
+    static REWRITE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn rewrite(
     text: &str,
     workspace: &Workspace<'_>,
@@ -779,6 +804,8 @@ fn rewrite(
     plan: &mut Plan,
     symbol_id: Option<&str>,
 ) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    REWRITE_PARSES.with(|parses| parses.set(parses.get() + 1));
     let Ok(syntax) = syn::parse_file(text) else {
         return Ok(None);
     };
@@ -815,7 +842,7 @@ fn rewrite(
     Ok(Some(next))
 }
 
-pub fn plan(
+pub(crate) fn plan(
     snapshot: &Snapshot,
     moves: &[MoveRequest],
     root: Option<&Path>,
@@ -859,6 +886,8 @@ pub fn plan(
                     .visit_file(&syntax);
                 }
             }
+            // No span outlives a container: keep proc_macro2's span map from growing.
+            crate::release_spans();
         }
         if next_explicit == old_explicit_path {
             converged = true;
@@ -938,15 +967,18 @@ pub fn plan(
         external_file_edits: manifest_edits(root, &workspace.renames),
         ..Plan::default()
     };
+    let prefilter = Prefilter::new(&workspace);
     for c in containers {
         let path = c.path_meta.as_str();
         let Some(key) = keys.get(path) else { continue };
         let mut rewritten_header = Vec::with_capacity(c.external_imports.len());
         for entry in &c.external_imports {
-            rewritten_header.push(
+            let rewritten = if prefilter.must_parse(&workspace, path, key, entry) {
                 rewrite(entry, &workspace, path, key, &mut plan, None)?
-                    .unwrap_or_else(|| entry.clone()),
-            );
+            } else {
+                None
+            };
+            rewritten_header.push(rewritten.unwrap_or_else(|| entry.clone()));
         }
         let external_imports = (rewritten_header != c.external_imports).then_some(rewritten_header);
         let mut symbol_rewrites = Vec::new();
@@ -955,6 +987,9 @@ pub fn plan(
             .into_iter()
             .flatten()
         {
+            if !prefilter.must_parse(&workspace, path, key, &sv.body) {
+                continue;
+            }
             if let Some(body) = rewrite(
                 &sv.body,
                 &workspace,
@@ -969,6 +1004,8 @@ pub fn plan(
                 });
             }
         }
+        // Every span of this container's parses is gone (edits hold byte ranges only).
+        crate::release_spans();
         if let Some(dest) = workspace.renames.get(path) {
             plan.container_renames.push(Rename {
                 from_path: path.to_string(),
@@ -1088,6 +1125,58 @@ mod tests {
         );
     }
 
+    /// #281: the planner only parses texts that can mention a moved module; a move in a large
+    /// workspace must not `syn`-parse every unrelated symbol, yet still rewrites every caller.
+    #[test]
+    fn unrelated_containers_are_not_parsed() {
+        use std::fmt::Write as _;
+        let mut files = vec![
+            (
+                "Cargo.toml".to_string(),
+                "[package]\nname = 'move-demo'\nversion = '0.1.0'\n".to_string(),
+            ),
+            (
+                "src/lib.rs".to_string(),
+                "pub mod bar;\npub mod user;\n".to_string(),
+            ),
+            ("src/bar.rs".to_string(), "pub fn f() {}\n".to_string()),
+            (
+                "src/user.rs".to_string(),
+                "pub fn g() { crate::bar::f(); }\n".to_string(),
+            ),
+        ];
+        let mut lib = "pub mod bar;\npub mod user;\n".to_string();
+        for i in 0..40 {
+            _ = writeln!(lib, "pub mod other{i};");
+            files.push((
+                format!("src/other{i}.rs"),
+                format!("pub fn h{i}() -> u32 {{ {i} }}\npub struct S{i}(u32);\n"),
+            ));
+        }
+        files[1].1 = lib;
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let f = Fixture::new(&borrowed);
+        super::REWRITE_PARSES.with(|parses| parses.set(0));
+        let result = f.plan("src/bar.rs", "src/baz.rs").unwrap();
+        let parses = super::REWRITE_PARSES.with(std::cell::Cell::get);
+        assert!(
+            result.to_string().contains("crate::baz::f()"),
+            "the caller is still rewritten: {result}"
+        );
+        assert!(
+            result.to_string().contains("pub mod baz;"),
+            "the declaration is still rewritten: {result}"
+        );
+        assert!(
+            parses < 10,
+            "only the moved file, its declaration and its caller are parsed, not 80 unrelated \
+             symbols: {parses} parses"
+        );
+    }
+
     #[test]
     fn physical_subdirectory_move_retains_the_module_attachment() {
         let f = Fixture::new(&[
@@ -1200,8 +1289,8 @@ mod tests {
             "snapshot": snapshot,
             "moves": [{"from_path": "src/old.rs", "to_path": "src/new.rs"}]
         });
-        let result = crate::handle(
-            &mut crate::check::CheckState::default(),
+        let result = crate::stdio::handle(
+            &crate::RustAdapter::default(),
             "plan_move_containers",
             &params,
         )

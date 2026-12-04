@@ -13,7 +13,7 @@ use std::process::Stdio;
 
 /// Rewritten body and number of identifier occurrences replaced.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Renamed {
+pub(crate) struct Renamed {
     pub body: String,
     pub replacements: usize,
 }
@@ -107,7 +107,7 @@ fn collect(
 }
 
 /// Rewrite identifier tokens, including statically recognizable `self` calls in methods.
-pub fn rename_symbol_body(
+pub(crate) fn rename_symbol_body(
     body: &str,
     old: &str,
     new: &str,
@@ -184,7 +184,7 @@ const FMT_EDITIONS: &[&str] = &["2021", "2024"];
 /// reordered `use` list or a touched doc comment is refused). Any failure (no `rustfmt` on
 /// `PATH`, a parse error) keeps the renamed body as is. `cwd` (the import root) is where
 /// rustfmt finds the project's `rustfmt.toml`.
-pub fn format_renamed(original: &str, renamed: &str, cwd: Option<&Path>) -> String {
+pub(crate) fn format_renamed(original: &str, renamed: &str, cwd: Option<&Path>) -> String {
     let off = matches!(
         std::env::var("SACE_RS_FMT_RENAME")
             .unwrap_or_default()

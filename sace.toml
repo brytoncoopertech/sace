@@ -8,7 +8,7 @@ match = ["crates/**/*.rs", "xtask/**/*.rs"]
 [tests.rs-adapter]
 command = ["cargo", "test", "--locked"]
 cwd = "adapters/rs"
-match = ["adapters/rs/**/*.rs"]
+match = ["adapters/rs/**/*.rs", "crates/sace-adapter-rs/**/*.rs"]
 
 [tests.ts-adapter]
 command = ["npm", "test"]

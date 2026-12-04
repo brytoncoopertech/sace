@@ -35,15 +35,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         // Forwards the exit code of the test command it runs (`--run`).
-        "impacted-tests" => {
-            return match home() {
-                Ok(home) => impacted::entry(home, args.to_vec()).await,
-                Err(error) => {
-                    eprintln!("sace: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
+        "impacted-tests" => return impacted::entry(args.to_vec()).await,
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
         | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" => {}

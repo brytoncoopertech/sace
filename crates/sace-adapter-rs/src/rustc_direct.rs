@@ -23,15 +23,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 /// When set, this binary runs as a `RUSTC_WRAPPER` and records primary-unit invocations here.
-pub const CAPTURE_ENV: &str = "SACE_RS_CAPTURE_OUT";
+pub(crate) const CAPTURE_ENV: &str = "SACE_RS_CAPTURE_OUT";
 
 /// Bounded flag cache: one entry per (scratch mirror, target set); LRU eviction above this.
-pub const MAX_FLAG_CACHE: usize = 16;
+pub(crate) const MAX_FLAG_CACHE: usize = 16;
 
 /// Never replayed: wrapper plumbing and jobserver handles that only exist inside a cargo run.
 const STRIPPED_ENV: &[&str] = &[
@@ -50,7 +51,7 @@ const LOADER_ERROR_CODES: &[&str] = &[
 
 /// One exact `rustc` invocation recorded by the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Invocation {
+pub(crate) struct Invocation {
     pub rustc: String,
     pub args: Vec<String>,
     pub cwd: String,
@@ -74,7 +75,7 @@ impl Invocation {
         out
     }
 
-    pub fn crate_name(&self) -> Option<&str> {
+    pub(crate) fn crate_name(&self) -> Option<&str> {
         self.values("--crate-name").first().copied()
     }
 
@@ -90,7 +91,7 @@ impl Invocation {
     }
 
     /// `--extern name=path` pairs (bare `--extern name` sysroot crates are skipped).
-    pub fn externs(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn externs(&self) -> Vec<(&str, &str)> {
         self.values("--extern")
             .into_iter()
             .filter_map(|v| v.split_once('='))
@@ -106,11 +107,11 @@ impl Invocation {
     }
 
     /// The positional crate-root source file.
-    pub fn crate_root(&self) -> Option<&str> {
+    pub(crate) fn crate_root(&self) -> Option<&str> {
         let mut prev: Option<&str> = None;
         for a in &self.args {
             if !a.starts_with('-')
-                && a.ends_with(".rs")
+                && crate::import::is_rs_path(a)
                 && !matches!(prev, Some("-o" | "--out-dir"))
             {
                 return Some(a);
@@ -121,7 +122,7 @@ impl Invocation {
     }
 
     /// Library artifacts this unit writes into its `--out-dir` (what dependents `--extern`).
-    pub fn outputs(&self) -> Vec<String> {
+    pub(crate) fn outputs(&self) -> Vec<String> {
         let (Some(dir), Some(name)) = (self.out_dir(), self.crate_name()) else {
             return Vec::new();
         };
@@ -140,7 +141,7 @@ impl Invocation {
 
     /// The unit that links a proc-macro crate's `.dylib` (`--crate-type proc-macro` with a `link`
     /// emit). Pinned: not replayed while the sources its dep-info lists are unchanged.
-    pub fn is_pinned_proc_macro(&self) -> bool {
+    pub(crate) fn is_pinned_proc_macro(&self) -> bool {
         self.values("--crate-type").contains(&"proc-macro")
             && self
                 .values("--emit")
@@ -149,7 +150,7 @@ impl Invocation {
     }
 
     /// Dynamic libraries a pinned proc-macro unit may write (what dependents `--extern`).
-    pub fn pinned_outputs(&self) -> Vec<String> {
+    pub(crate) fn pinned_outputs(&self) -> Vec<String> {
         if !self.is_pinned_proc_macro() {
             return Vec::new();
         }
@@ -175,7 +176,7 @@ impl Invocation {
     }
 
     /// A real crate unit of a primary package (not a build script, not a `--print` probe).
-    pub fn is_primary_unit(&self) -> bool {
+    pub(crate) fn is_primary_unit(&self) -> bool {
         match self.crate_name() {
             Some(n) => n != "___" && !n.starts_with("build_script_") && self.crate_root().is_some(),
             None => false,
@@ -184,7 +185,11 @@ impl Invocation {
 
     /// Redirect local outputs and let rustc find replayed crates through both direct
     /// `--extern` flags and transitive dependency lookup.
-    pub fn direct_args(&self, out_dir: &Path, remap: &BTreeMap<String, String>) -> Vec<String> {
+    pub(crate) fn direct_args(
+        &self,
+        out_dir: &Path,
+        remap: &BTreeMap<String, String>,
+    ) -> Vec<String> {
         let mut out = Vec::with_capacity(self.args.len() + 2);
         if !remap.is_empty() {
             out.push("-L".to_string());
@@ -224,7 +229,7 @@ impl Invocation {
 /// `RUSTC_WRAPPER` entry point: `sace-adapter-rs <rustc> <args...>` with `SACE_RS_CAPTURE_OUT`
 /// set. Records the invocation of every primary unit, then runs the real `rustc` unchanged so
 /// Cargo finishes the build (dependencies included) exactly as it would have.
-pub fn wrapper_main(capture_dir: &Path, args: &[OsString]) -> i32 {
+pub(crate) fn wrapper_main(capture_dir: &Path, args: &[OsString]) -> i32 {
     let rustc = &args[1];
     let rest = &args[2..];
     if std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
@@ -273,7 +278,7 @@ fn record(dir: &Path, inv: &Invocation) -> Result<(), String> {
 }
 
 /// Read every recorded invocation from a capture dir, deduplicated and dependency-ordered.
-pub fn read_captures(dir: &Path) -> Result<Vec<Invocation>, String> {
+pub(crate) fn read_captures(dir: &Path) -> Result<Vec<Invocation>, String> {
     let mut files: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(rd) => rd
             .flatten()
@@ -296,7 +301,7 @@ pub fn read_captures(dir: &Path) -> Result<Vec<Invocation>, String> {
 }
 
 /// Order units so every local `--extern` producer runs before its consumers.
-pub fn topo_sort(units: Vec<Invocation>) -> Result<Vec<Invocation>, String> {
+pub(crate) fn topo_sort(units: Vec<Invocation>) -> Result<Vec<Invocation>, String> {
     let mut producer: BTreeMap<String, usize> = BTreeMap::new();
     for (i, u) in units.iter().enumerate() {
         for o in u.outputs() {
@@ -351,7 +356,7 @@ fn content_line(p: &Path) -> String {
 /// Every source file a pinned proc-macro unit was compiled from, read from its dep-info (paths
 /// resolved against the unit's cwd). `Err` when the dep-info is missing or lists nothing: the
 /// pinned `.dylib` could then go stale unnoticed, so the capture must not be cached.
-pub fn proc_macro_sources(u: &Invocation) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn proc_macro_sources(u: &Invocation) -> Result<Vec<PathBuf>, String> {
     let d = u.dep_info().ok_or_else(|| {
         format!(
             "proc-macro `{}` has no dep-info path",
@@ -381,7 +386,7 @@ pub fn proc_macro_sources(u: &Invocation) -> Result<Vec<PathBuf>, String> {
 /// The dependency fingerprint (`invDirectRustcCoherent`). Local unit outputs are excluded (they are
 /// redirected to the scratch out dir and change by design); source files are excluded (they ARE
 /// the edit being checked); everything a unit links against or is configured by is included.
-pub fn fingerprint(
+pub(crate) fn fingerprint(
     mirror: &Path,
     units: &[Invocation],
     dep_artifacts: &BTreeSet<String>,
@@ -404,10 +409,11 @@ pub fn fingerprint(
         .cloned()
         .collect();
     for u in units {
-        s.push_str(&format!(
-            "unit {}\n",
+        _ = writeln!(
+            s,
+            "unit {}",
             sha256_hex(&serde_json::to_vec(u).unwrap_or_default())
-        ));
+        );
         stats.insert(u.rustc.clone());
         for (_, p) in u.externs() {
             if !local.contains(&compiler_path(p)) {
@@ -418,14 +424,14 @@ pub fn fingerprint(
             // Directory existence only: its mtime moves whenever ANY crate sharing the target dir
             // is built, which says nothing about this unit's inputs (those are stat'ed above).
             let ok = Path::new(d).is_dir();
-            s.push_str(&format!("L {d}|{ok}\n"));
+            _ = writeln!(s, "L {d}|{ok}");
         }
         if let Some(root) = u.crate_root() {
             let p = Path::new(&u.cwd).join(root);
-            s.push_str(&format!("root {}|{}\n", p.display(), p.is_file()));
+            _ = writeln!(s, "root {}|{}", p.display(), p.is_file());
         }
         if let Some(out) = u.env.get("OUT_DIR") {
-            s.push_str(&format!("OUT_DIR {out}|{}\n", Path::new(out).is_dir()));
+            _ = writeln!(s, "OUT_DIR {out}|{}", Path::new(out).is_dir());
         }
         match build_script_inputs(u) {
             Ok(paths) => {
@@ -433,23 +439,20 @@ pub fn fingerprint(
                     stat_tree(&p, &mut stats);
                 }
             }
-            Err(e) => s.push_str(&format!("unsafe {e}\n")),
+            Err(e) => _ = writeln!(s, "unsafe {e}"),
         }
         if u.is_pinned_proc_macro() {
             // Content, not mtimes: the mirror's overlay files are re-touched before captures.
             match proc_macro_sources(u) {
                 Ok(paths) => {
                     for p in paths {
-                        s.push_str(&format!("pm {}", content_line(&p)));
+                        _ = write!(s, "pm {}", content_line(&p));
                     }
                 }
-                Err(e) => s.push_str(&format!("unsafe {e}\n")),
+                Err(e) => _ = writeln!(s, "unsafe {e}"),
             }
             if let Some(dir) = u.env.get("CARGO_MANIFEST_DIR") {
-                s.push_str(&format!(
-                    "pm {}",
-                    content_line(&Path::new(dir).join("Cargo.toml"))
-                ));
+                _ = write!(s, "pm {}", content_line(&Path::new(dir).join("Cargo.toml")));
             }
         }
     }
@@ -482,7 +485,7 @@ fn stat_tree(p: &Path, stats: &mut BTreeSet<String>) {
 /// The files whose change makes cargo re-run a primary package's build script, read from the
 /// build script's `output` next to `OUT_DIR`. `Err` when cargo would re-run it on ANY package
 /// edit (no `rerun-if-*` directive) — replay can never reproduce that, so it must not be cached.
-pub fn build_script_inputs(u: &Invocation) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn build_script_inputs(u: &Invocation) -> Result<Vec<PathBuf>, String> {
     let Some(out_dir) = u.env.get("OUT_DIR") else {
         return Ok(Vec::new());
     };
@@ -523,7 +526,10 @@ pub fn build_script_inputs(u: &Invocation) -> Result<Vec<PathBuf>, String> {
 /// cargo reported for the capture (anything else would be linked stale), and no build script
 /// needs re-running. A pinned proc-macro must not link another primary unit: replay never
 /// rebuilds its `.dylib`, so an edit to that unit would leave the macro stale.
-pub fn replay_safe(units: &[Invocation], dep_artifacts: &BTreeSet<String>) -> Result<(), String> {
+pub(crate) fn replay_safe(
+    units: &[Invocation],
+    dep_artifacts: &BTreeSet<String>,
+) -> Result<(), String> {
     let local: BTreeSet<String> = units.iter().flat_map(Invocation::outputs).collect();
     let pinned: BTreeSet<String> = units.iter().flat_map(Invocation::pinned_outputs).collect();
     for u in units {
@@ -553,13 +559,13 @@ pub fn replay_safe(units: &[Invocation], dep_artifacts: &BTreeSet<String>) -> Re
 /// Every dependency artifact a capture build reported (`compiler-artifact` lines, fresh or not),
 /// excluding the primary units themselves (every package under `mirror`: a `--workspace` capture).
 #[cfg(test)]
-pub fn dependency_artifacts(cargo_stdout: &str, mirror: &Path) -> BTreeSet<String> {
+pub(crate) fn dependency_artifacts(cargo_stdout: &str, mirror: &Path) -> BTreeSet<String> {
     dependency_artifacts_by(cargo_stdout, |m| m.starts_with(mirror))
 }
 
 /// [`dependency_artifacts`] where `is_primary(manifest_path)` decides which packages are primary
 /// (a `-p` capture: workspace members outside the selection are ordinary dependencies).
-pub fn dependency_artifacts_by(
+pub(crate) fn dependency_artifacts_by(
     cargo_stdout: &str,
     is_primary: impl Fn(&Path) -> bool,
 ) -> BTreeSet<String> {
@@ -592,12 +598,15 @@ pub fn dependency_artifacts_by(
 /// True if Cargo reported any primary unit as `fresh` (it did not run rustc, so it is missing
 /// from the capture and the capture must not be trusted).
 #[cfg(test)]
-pub fn capture_incomplete(cargo_stdout: &str, mirror: &Path) -> bool {
+pub(crate) fn capture_incomplete(cargo_stdout: &str, mirror: &Path) -> bool {
     capture_incomplete_by(cargo_stdout, |m| m.starts_with(mirror))
 }
 
 /// [`capture_incomplete`] with an explicit primary-package predicate over `manifest_path`.
-pub fn capture_incomplete_by(cargo_stdout: &str, is_primary: impl Fn(&Path) -> bool) -> bool {
+pub(crate) fn capture_incomplete_by(
+    cargo_stdout: &str,
+    is_primary: impl Fn(&Path) -> bool,
+) -> bool {
     cargo_stdout.lines().any(|line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return false;
@@ -615,7 +624,7 @@ pub fn capture_incomplete_by(cargo_stdout: &str, is_primary: impl Fn(&Path) -> b
 
 /// Replay every captured unit (except pinned proc-macros) with `rustc` directly. Returns rustc's JSON diagnostics (all
 /// levels; the caller maps errors), or `Err` when the flags must be considered stale.
-pub fn run_direct(units: &[Invocation], out_dir: &Path) -> Result<Vec<Value>, String> {
+pub(crate) fn run_direct(units: &[Invocation], out_dir: &Path) -> Result<Vec<Value>, String> {
     // This scratch directory is shared by different captured unit sets. Only the
     // current replay's artifacts should be visible to the transitive crate loader.
     match fs::remove_dir_all(out_dir) {
@@ -696,7 +705,7 @@ pub fn run_direct(units: &[Invocation], out_dir: &Path) -> Result<Vec<Value>, St
 
 /// One cached capture.
 #[derive(Debug, Clone)]
-pub struct Captured {
+pub(crate) struct Captured {
     pub units: Vec<Invocation>,
     pub dep_artifacts: BTreeSet<String>,
     pub fingerprint: String,
@@ -705,13 +714,13 @@ pub struct Captured {
 
 /// Bounded LRU of captured flags (`MAX_FLAG_CACHE` entries, so RAM stays O(1)).
 #[derive(Debug, Default)]
-pub struct FlagCache {
+pub(crate) struct FlagCache {
     entries: BTreeMap<String, Captured>,
     tick: u64,
 }
 
 impl FlagCache {
-    pub fn get(&mut self, key: &str) -> Option<Captured> {
+    pub(crate) fn get(&mut self, key: &str) -> Option<Captured> {
         self.tick += 1;
         let t = self.tick;
         self.entries.get_mut(key).map(|e| {
@@ -720,7 +729,7 @@ impl FlagCache {
         })
     }
 
-    pub fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: String,
         units: Vec<Invocation>,
@@ -750,17 +759,17 @@ impl FlagCache {
         }
     }
 
-    pub fn remove(&mut self, key: &str) {
+    pub(crate) fn remove(&mut self, key: &str) {
         self.entries.remove(key);
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[cfg(test)]
-    pub fn contains(&self, key: &str) -> bool {
+    pub(crate) fn contains(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }
 }

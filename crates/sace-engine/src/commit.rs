@@ -12,7 +12,7 @@
 //!   6. Bounded Phase 1 re-check retries on staleness; exact rejection otherwise
 //! - Interactive `rebase_tx`: two-step pin-new-before-unpin-old rebase advancing `tx.base` to `HEAD`.
 
-use crate::adapter::LanguageAdapter;
+use crate::adapter::{LanguageAdapter, ValidationHints};
 use crate::graph_audit::{UnresolvedRatchet, check_unresolved_ratchet};
 use crate::store::{DeltaCommit, ObjectStore, StoreError};
 use sace_model::{
@@ -1442,7 +1442,7 @@ impl CommitEngine {
         container_ids: &BTreeSet<ContainerId>,
     ) -> Result<Snapshot, CommitError> {
         let base = store.get_container_slice(&tx.base_snapshot_id, container_ids)?;
-        let writes = tx
+        let writes: BTreeMap<SymbolId, SymbolVersion> = tx
             .writes
             .iter()
             .filter(|(sid, sv)| {
@@ -1466,22 +1466,57 @@ impl CommitEngine {
             .intersection(container_ids)
             .cloned()
             .collect();
-        let mut snapshot = Self::overlay(
-            &base,
-            &writes,
-            &BTreeMap::new(),
+        // The slice is overlaid IN PLACE (#281): a bulk move over a large language slice never
+        // holds the base and the overlaid copy at once.
+        let mut snapshot = Self::overlay_into(
+            base,
+            writes,
             ContainerOps {
                 writes: &containers,
                 deleted: &deleted,
             },
             &order_touched,
-            0,
-            None,
         );
         snapshot
             .symbols
             .retain(|_, sv| snapshot.containers.contains_key(&sv.container_id));
         Ok(snapshot)
+    }
+
+    /// [`Self::overlay`] of `writes` (no derived writes, `new_ver` 0, no commit stamp) applied
+    /// to `snap` in place: the same snapshot, without cloning every base symbol and container.
+    /// Only the previous versions of the written symbols are kept, for
+    /// [`reconcile_members`].
+    fn overlay_into(
+        mut snap: Snapshot,
+        writes: BTreeMap<SymbolId, SymbolVersion>,
+        ops: ContainerOps<'_>,
+        order_touched: &BTreeSet<ContainerId>,
+    ) -> Snapshot {
+        let prev: BTreeMap<SymbolId, SymbolVersion> = writes
+            .keys()
+            .filter_map(|sid| snap.symbols.get(sid).map(|sv| (sid.clone(), sv.clone())))
+            .collect();
+        let changed: Vec<SymbolId> = writes.keys().cloned().collect();
+        for (sid, mut sv) in writes {
+            sv.sym_ver = 0;
+            sv.rehash();
+            snap.symbols.insert(sid, sv);
+        }
+        for cid in order_touched {
+            if let Some(ctr) = snap.containers.get_mut(cid) {
+                ctr.order_ver = 0;
+                ctr.rehash();
+            }
+        }
+        apply_container_writes(&mut snap.containers, ops, order_touched, 0);
+        reconcile_members(
+            &mut snap.containers,
+            &prev,
+            changed.iter().filter_map(|sid| snap.symbols.get(sid)),
+        );
+        snap.compute_id();
+        snap
     }
 
     /// Like [`Self::tx_overlay_snapshot`], but over the `O(k)` closure of the containers the tx
@@ -1556,12 +1591,13 @@ impl CommitEngine {
         let mut seeds = Self::tx_seed_containers(tx, &[]);
         seeds.extend(tx.container_bases.keys().cloned());
         let base = Self::advisory_base(store, adapter, tx, seeds, None)?;
-        match Self::phase1_check_full(
+        match Self::phase1_check_with(
             adapter,
             &base,
             &tx.writes,
             &tx.order_touched,
             tx.container_ops(),
+            true,
         ) {
             Ok(_) => Ok(Vec::new()),
             Err(CommitError::ValidationFailed(diags)) => Ok(diags),
@@ -1701,7 +1737,7 @@ impl CommitEngine {
                 )
             })?;
         Ok(adapter
-            .validate_scoped(&overlay, &check_set)
+            .validate_scoped_with_hints(&overlay, &check_set, ValidationHints::ADVISORY)
             .err()
             .unwrap_or_default())
     }
@@ -2040,7 +2076,11 @@ impl CommitEngine {
                 0,
                 None,
             );
-            if let Err(more) = adapter.validate_scoped(&overlay, &alive_callers) {
+            if let Err(more) = adapter.validate_scoped_with_hints(
+                &overlay,
+                &alive_callers,
+                ValidationHints::ADVISORY,
+            ) {
                 diags.extend(more);
             }
         }
@@ -2181,7 +2221,7 @@ impl CommitEngine {
             return Ok(Vec::new());
         }
         Ok(adapter
-            .validate_scoped(&overlay, &check)
+            .validate_scoped_with_hints(&overlay, &check, ValidationHints::ADVISORY)
             .err()
             .unwrap_or_default())
     }
@@ -2382,7 +2422,11 @@ impl CommitEngine {
                 check_set.insert(sid.clone());
             }
         }
-        let advisory_diagnostics = match adapter.validate_scoped(&overlay, &check_set) {
+        let advisory_diagnostics = match adapter.validate_scoped_with_hints(
+            &overlay,
+            &check_set,
+            ValidationHints::ADVISORY,
+        ) {
             Ok(()) => Vec::new(),
             Err(d) => d,
         };
@@ -2451,6 +2495,19 @@ impl CommitEngine {
         writes: &BTreeMap<SymbolId, SymbolVersion>,
         order_touched: &BTreeSet<ContainerId>,
         ops: ContainerOps<'_>,
+    ) -> Result<CheckedTx, CommitError> {
+        Self::phase1_check_with(adapter, check_snapshot, writes, order_touched, ops, false)
+    }
+
+    /// [`Self::phase1_check_full`]; `advisory` marks a check whose failures are only reported
+    /// (`validate_staged`) and that `commit` repeats without it ([`ValidationHints::advisory`]).
+    fn phase1_check_with(
+        adapter: &dyn LanguageAdapter,
+        check_snapshot: &Snapshot,
+        writes: &BTreeMap<SymbolId, SymbolVersion>,
+        order_touched: &BTreeSet<ContainerId>,
+        ops: ContainerOps<'_>,
+        advisory: bool,
     ) -> Result<CheckedTx, CommitError> {
         let derived_writes = adapter.compute_derived_writes(check_snapshot, writes);
         let overlay = Self::overlay(
@@ -2581,8 +2638,9 @@ impl CommitEngine {
             .validate_scoped_with_hints(
                 &overlay,
                 &checked_set,
-                crate::adapter::ValidationHints {
+                ValidationHints {
                     direct_packages_only,
+                    advisory,
                 },
             )
             .map_err(CommitError::ValidationFailed)?;

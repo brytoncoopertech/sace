@@ -10,6 +10,7 @@
 //! back to its token trees too.
 
 use crate::model::Snapshot;
+use crate::model::SnapshotExt as _;
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -210,7 +211,7 @@ fn package_dir(dir: &str, manifests: &BTreeSet<&str>, repo_root: Option<&Path>) 
 
 /// Whether `path` is a plain repo-relative path (no absolute prefix, drive, empty, `.` or `..`
 /// component) that may be written into a scratch mirror.
-pub fn is_safe_relative(path: &str) -> bool {
+pub(crate) fn is_safe_relative(path: &str) -> bool {
     !path.starts_with('/')
         && path
             .split('/')
@@ -223,7 +224,7 @@ pub fn is_safe_relative(path: &str) -> bool {
 /// resolve against the including file's directory, `concat!(env!("CARGO_MANIFEST_DIR"), "/..")`
 /// against its package directory; absolute targets and targets escaping the repository root are
 /// dropped.
-pub fn referenced_paths(snap: &Snapshot, repo_root: Option<&Path>) -> BTreeSet<String> {
+pub(crate) fn referenced_paths(snap: &Snapshot, repo_root: Option<&Path>) -> BTreeSet<String> {
     let manifests: BTreeSet<&str> = snap
         .containers
         .values()

@@ -16,6 +16,7 @@ members = [
   "crates/sace-adapter-hcl",
   "crates/sace-adapter-ts",
   "crates/sace-adapter-py",
+  "crates/sace-adapter-rs",
   "crates/sace-git",
   "crates/sace-mcp",
   "crates/sace-server",
@@ -53,6 +54,7 @@ sace-adapter-text = { path = "crates/sace-adapter-text" }
 sace-adapter-hcl = { path = "crates/sace-adapter-hcl" }
 sace-adapter-ts = { path = "crates/sace-adapter-ts" }
 sace-adapter-py = { path = "crates/sace-adapter-py" }
+sace-adapter-rs = { path = "crates/sace-adapter-rs" }
 sace-git = { path = "crates/sace-git" }
 sace-mcp = { path = "crates/sace-mcp" }
 sace-server = { path = "crates/sace-server" }
