@@ -136,6 +136,8 @@ struct Walk<'a> {
     overlay: &'a Overlay<'a>,
     paths: BTreeMap<ContainerId, String>,
     policy: &'a dyn ImpactPolicy,
+    /// Directive declarers of the snapshot, loaded on the first expansion.
+    directives: std::cell::OnceCell<crate::graph_audit::DirectiveIndex>,
 }
 
 impl Walk<'_> {
@@ -206,11 +208,13 @@ impl Walk<'_> {
             self.snapshot_id,
             id,
         )?);
-        out.extend(crate::graph_audit::declared_callers(
-            self.store,
-            self.snapshot_id,
-            sv,
-        )?);
+        if self.directives.get().is_none() {
+            let index = crate::graph_audit::DirectiveIndex::load(self.store, self.snapshot_id)?;
+            let _ = self.directives.set(index);
+        }
+        if let Some(index) = self.directives.get() {
+            out.extend(index.callers_of(sv));
+        }
         out.extend(
             self.overlay
                 .symbols
@@ -262,6 +266,7 @@ fn plan(
         overlay,
         paths: BTreeMap::new(),
         policy,
+        directives: std::cell::OnceCell::new(),
     };
     let mut result = ImpactTestPlan::default();
     let mut reason: Option<String> = None;

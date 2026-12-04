@@ -31,20 +31,37 @@ from a cold build.
 ## Tier 1 — the commit gate
 
 ```bash
+cargo xtask test --impacted                    # only what the branch's changes reach (see below)
 cargo nextest run --workspace --profile fast   # pure core only, skips process-level E2E
-cargo nextest run --workspace                  # everything
+cargo nextest run --workspace                  # everything except the multi-minute benchmarks
+cargo nextest run --workspace --profile bench  # only those benchmarks
+cargo nextest run --workspace --profile ci     # everything (what CI runs)
 cargo clippy --workspace --all-targets -- -D warnings
 cd proofs && lake build                        # all Lean proofs, zero sorry
 ```
 
-`.config/nextest.toml` defines three profiles:
+`cargo xtask test` wraps the same profiles: `--fast` (the default), `--bench`, `--full` (`ci`),
+and `--impacted [--base <ref>] [--suite <name>]`, which runs `sace impacted-tests --run`: every
+`sace.toml` suite narrowed to the tests SACE's symbol graph says the changes since the merge base
+with `origin/main` reach (`cargo nextest run -p <crate> -E 'test(..)'` for the Rust suite). The
+graph is cached in `.sace/impact.db`; the first run imports the merge base (about 11 s on this
+repo), an unchanged rerun answers in well under a second, and a rerun after an edit re-imports the
+changed files first. Global inputs (`Cargo.toml`, `Cargo.lock`, `.config/nextest.toml`,
+`sace.toml`, ...) and anything outside the graph fall back to the full suite, and the reason is
+printed (`--json` for the structured report).
+
+`.config/nextest.toml` defines four profiles:
 
 - **`default`**: fail fast, 60 s slow-timeout (a test is killed after 2 periods). Tests that
   spawn `node` / `tsgo` / `python3` or measure latency join the `process-e2e` group (max 2 at a
-  time, 120 s period), so a subprocess storm can't skew latency assertions.
+  time, 120 s period), so a subprocess storm can't skew latency assertions. Its
+  `default-filter` skips the multi-minute latency / RSS benchmarks (`*_benchmark`,
+  `*_benchmark_on_*`).
 - **`fast`**: excludes the `process-e2e` tests and uses a 10 s slow-timeout. Use it as the
-  inner loop. On the current tree it runs 14 tests in about 1.5 s.
-- **`ci`**: never fails fast, prints failures immediately and again at the end, and writes
+  inner loop.
+- **`bench`**: ONLY those benchmarks, one at a time, with a 300 s slow-timeout.
+- **`ci`**: every test (its `default-filter` is `all()`, since profiles inherit the default
+  one), never fails fast, prints failures immediately and again at the end, and writes
   `target/nextest/ci/junit.xml`.
 
 No profile retries tests. SACE's tests are deterministic (seeded SplitMix64, `BTreeMap`

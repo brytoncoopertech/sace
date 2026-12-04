@@ -160,9 +160,25 @@ patterns = [".unwrap()", "todo!()"]
 `run_tests(suite: "frontend", tx_id: ?, impacted_only: true)` uses the suite's working
 directory and repo-relative `match` globs. For custom discovery, set `match` to cover
 every file the suite can run. Explicit globs scope file-based narrowing and turn off the discovery guards. Name- and module-based runners retain convention-owned tests outside these globs. The command receives paths relative to its working directory.
-SACE recognizes Cargo, pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest,
-Nx, Bun, Jest, Deno and Playwright. When a suite has runner configuration with opaque
-discovery rules, use complete `match` globs to enable narrowing.
+SACE recognizes Cargo, cargo-nextest, pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint,
+Vitest, Nx, Bun, Jest, Deno and Playwright. When a suite has runner configuration with opaque
+discovery rules, use complete `match` globs to enable narrowing. Rust tests are always the
+test-attributed functions the adapter classifies, so a Rust suite may match its whole source tree
+(`crates/**/*.rs`) without turning library code into opaque tests.
+
+`cargo nextest run` is narrowed with ONE anchored filterset,
+`-E 'test(/^(.*::)?(name_a|name_b)$/)'` (top-level and module-nested tests, never `name_a_x`) and
+`--no-tests=warn`. When the command selects the whole workspace (`--workspace` / `--all`, no
+`-p` / `--exclude` / target flags) and every impacted test maps to a workspace package, the
+workspace flag is replaced by `-p <pkg>` for each, so untouched crates are never built. A caller
+that already selects tests (`-E`, a name filter, filters after `--`) runs the full command.
+
+Locally, `sace impacted-tests [--base <ref>] [--suite <name>] [--json] [--run]` prints (or runs)
+every suite narrowed to the changes since the merge base with `--base` (default `origin/main`),
+from a symbol graph cached in `.sace/impact.db`. It fails closed per suite: a changed global
+input, a changed file no adapter imports, or a changed path the suite's sources name runs the
+suite's full command, and a Cargo suite whose impact walk falls back runs the reverse-dependency
+closure of the touched crates instead of the whole workspace.
 
 Set `runner` to a registered runner name when the suite uses a wrapper that transparently forwards runner flags:
 

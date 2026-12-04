@@ -4,6 +4,7 @@ use std::path::PathBuf;
 mod client;
 mod daemon;
 mod deps_cmd;
+mod impacted;
 mod new_cmd;
 use std::path::Path;
 mod options;
@@ -32,6 +33,16 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "-V" | "--version" => {
             println!("sace {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
+        }
+        // Forwards the exit code of the test command it runs (`--run`).
+        "impacted-tests" => {
+            return match home() {
+                Ok(home) => impacted::entry(home, args.to_vec()).await,
+                Err(error) => {
+                    eprintln!("sace: {error}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
@@ -85,6 +96,9 @@ sace <command> [options]\n\n\
                   Run an SGP pipeline (uses stdin by default)\n\
   pr              Export a pull request through the daemon\n\
   diff [commit | from..to]  Review committed symbol changes [--repo <id>] [--path-prefix <path>]\n\
+  impacted-tests [path] [--base <ref>] [--suite <name>] [--json] [--run] [--rebuild]\n\
+                  Narrow each sace.toml test suite to the tests the symbol graph says the\n\
+                  changes since the merge base with --base (default origin/main) can reach\n\
   doctor [path] [--json] Detect project adapters and check the daemon\n\
   status [--json] List repositories on the local daemon\n\
   ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\

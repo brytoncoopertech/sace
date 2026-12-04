@@ -57,7 +57,10 @@
 
 #[cfg(test)]
 use crate::runner_port::quint_test_call;
-pub use crate::runner_port::{apply_impact_plan, apply_impact_plan_in, test_runner_kind};
+pub use crate::runner_port::{
+    apply_impact_plan, apply_impact_plan_in, apply_in_suite, cargo_package_of, scope_to_packages,
+    test_runner_kind,
+};
 use crate::runner_port::{exe_name, flag_value, full_run, with_local_runner};
 use crate::{McpServer, ToolResponse, str_param, string_list, to_json};
 use sace_engine::slice::{MemberIndex, strip_banner, text_changed_containers};

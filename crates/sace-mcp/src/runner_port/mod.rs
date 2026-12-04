@@ -12,6 +12,7 @@ use std::path::Path;
 mod files;
 mod gradle;
 mod names;
+mod nextest;
 mod nx;
 mod quint;
 mod vitest;
@@ -93,6 +94,8 @@ impl std::fmt::Debug for dyn RunnerBackend {
 
 /// Every registered runner, in launcher-parser match order.
 static RUNNERS: &[&dyn RunnerBackend] = &[
+    // Before `Cargo`: `cargo nextest run` is nextest's own action, never `cargo test`.
+    &nextest::CargoNextest,
     &names::Cargo,
     &names::Pytest,
     &names::Node,
@@ -110,12 +113,13 @@ static RUNNERS: &[&dyn RunnerBackend] = &[
     &files::Playwright,
 ];
 
-/// The registered runner called `name` (or launched by program `name`).
+/// The registered runner called `name` (or else launched by program `name`): a registry name
+/// wins, so `cargo` stays `cargo test` although `cargo nextest` shares its program.
 fn runner_for_name(name: &str) -> Option<&'static dyn RunnerBackend> {
-    RUNNERS
-        .iter()
-        .copied()
-        .find(|runner| runner.name() == name || runner.programs().contains(&name))
+    let runners = || RUNNERS.iter().copied();
+    runners()
+        .find(|runner| runner.name() == name)
+        .or_else(|| runners().find(|runner| runner.programs().contains(&name)))
 }
 
 /// Whether the first non-option argument is one of `action`.
@@ -412,6 +416,8 @@ fn relative_to<'a>(cwd: &str, path: &'a str) -> Option<&'a str> {
     }
 }
 
+pub use nextest::{cargo_package_of, scope_to_packages};
+
 pub fn apply_impact_plan(spec: TestRunSpec, plan: &ImpactTestPlan) -> (TestRunSpec, ImpactRun) {
     apply_impact_plan_in(spec, plan, None)
 }
@@ -424,7 +430,9 @@ pub fn apply_impact_plan_in(
     apply_in_suite(spec, plan, root, None)
 }
 
-pub(super) fn apply_in_suite(
+/// [`apply_impact_plan_in`] for a `sace.toml` suite: its declared runner, narrowing template and
+/// `match` scope steer the narrowing (`run_tests(suite:, impacted_only: true)`).
+pub fn apply_in_suite(
     spec: TestRunSpec,
     plan: &ImpactTestPlan,
     root: Option<&Path>,

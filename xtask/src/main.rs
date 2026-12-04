@@ -2,13 +2,20 @@
 //!
 //! ```text
 //! cargo xtask ci [--all-adapters] [--quint] [--skip-lean] [--skip-ts]
+//! cargo xtask test [--fast | --impacted [--base <ref>] [--suite <name>] | --bench | --full]
 //! cargo xtask check-sorry                                # fail on `sorry`/`admit`/`axiom` in proofs/
 //! cargo xtask check-harness                              # fail on unit tests in `test = false` crates
 //! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
 //! cargo xtask check-ui                                   # dashboard bundle fresh + token-only CSS/HTML
 //! ```
 //! The default CI runs the core adapter suites and Lean proofs. Use `--all-adapters` for
-//! experimental adapter suites and `--quint` for the full model suite.
+//! experimental adapter suites and `--quint` for the full model suite. With `cargo-nextest` on
+//! `PATH` the workspace tests run as `cargo nextest run --profile ci` (every test, benchmarks
+//! included) plus `cargo test --doc`; without it, as `cargo test`.
+//!
+//! `cargo xtask test` is the local loop: `--fast` (default) the pure-core nextest profile,
+//! `--impacted` only what SACE's symbol graph says the branch's changes reach
+//! (`sace impacted-tests --run`), `--bench` only the multi-minute benchmarks, `--full` everything.
 //!
 
 use std::env;
@@ -39,6 +46,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let outcome = match args.first().map(String::as_str) {
         Some("ci") => ci(&args[1..]),
+        Some("test") => test(&args[1..]),
         Some("check-sorry") => check_sorry(&repo_root().join("proofs")).map(|n| {
             println!("check-sorry: OK ({n} .lean files, zero sorry/admit/axiom)");
         }),
@@ -77,6 +85,10 @@ fn print_help() {
          ci [--all-adapters] [--quint] [--skip-lean] [--skip-ts]\n    \
            Run workspace checks, core adapter suites, and Lean proofs.\n    \
            --all-adapters adds Go, PHP, Swift, SFC, HCL and SQL suites.\n  \
+         test [--fast | --impacted [--base <ref>] [--suite <name>] | --bench | --full]\n    \
+           Local test loop over cargo-nextest: --fast (default) pure-core profile,\n    \
+           --impacted only SACE-symbol-impacted suites and tests (sace impacted-tests --run),\n    \
+           --bench only the benchmarks, --full every test (the CI profile).\n  \
          check-sorry           fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
          check-harness         fail if a `test = false` crate grows #[cfg(test)] code\n  \
          check-clippy-config   fail if a per-crate clippy.toml drops a root rule\n  \
@@ -223,10 +235,17 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
     if all_adapters {
         test_experimental_adapters(ci)?;
     }
-    let mut test = vec!["test"];
+    let nextest = has_nextest();
+    // `cargo nextest run --profile ci` runs every test (benchmarks included) but no doctests.
+    let mut test = if nextest {
+        vec!["nextest", "run", "--profile", "ci"]
+    } else {
+        vec!["test"]
+    };
     test.extend(&scope);
     if !all_adapters {
         // These suites live in shared test binaries. Keep general bridge and router coverage.
+        // nextest emulates libtest's `-- --skip <substring>` exactly.
         test.extend([
             "--",
             "--skip",
@@ -240,6 +259,11 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
         ]);
     }
     ci.run("test", ".", "cargo", &test)?;
+    if nextest {
+        let mut doc = vec!["test", "--doc"];
+        doc.extend(&scope);
+        ci.run("doctest", ".", "cargo", &doc)?;
+    }
     if has("--skip-lean") {
         println!("\n==> [lean] skipped (--skip-lean)");
     } else {
@@ -253,6 +277,108 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
         ci.run("quint", "models", "bash", &["check.sh", "all"])?;
     }
     Ok(())
+}
+
+/// Whether `cargo-nextest` is installed (on `PATH`).
+fn has_nextest() -> bool {
+    sace_host::resolve_program("cargo-nextest", None).is_some()
+}
+
+/// `cargo xtask test`: the local test loop (see the module docs).
+fn test(flags: &[String]) -> Result {
+    let mut ci = Ci {
+        root: repo_root(),
+        timings: Vec::new(),
+    };
+    let result = test_steps(&mut ci, flags);
+    println!("{}", ci.summary());
+    result
+}
+
+fn test_steps(ci: &mut Ci, flags: &[String]) -> Result {
+    let mode = test_mode(flags)?;
+    if !has_nextest() {
+        return Err(
+            "`cargo xtask test` runs cargo-nextest: install it with `cargo install cargo-nextest \
+             --locked` (or run `cargo test --workspace`)"
+                .into(),
+        );
+    }
+    match mode {
+        TestMode::Profile(profile) => ci.run(
+            profile,
+            ".",
+            "cargo",
+            &["nextest", "run", "--workspace", "--profile", profile],
+        ),
+        TestMode::Impacted(extra) => {
+            let mut args = vec![
+                "run",
+                "--quiet",
+                "--package",
+                "sace-server",
+                "--bin",
+                "sace",
+                "--",
+                "impacted-tests",
+                "--run",
+            ];
+            args.extend(extra.iter().map(String::as_str));
+            ci.run("impacted", ".", "cargo", &args)
+        }
+    }
+}
+
+/// What `cargo xtask test` runs.
+#[derive(Debug, PartialEq, Eq)]
+enum TestMode {
+    /// `cargo nextest run --workspace --profile <profile>`.
+    Profile(&'static str),
+    /// `sace impacted-tests --run` with these extra arguments (`--base <ref>`, `--suite <name>`).
+    Impacted(Vec<String>),
+}
+
+fn test_mode(flags: &[String]) -> Result<TestMode> {
+    let mut mode: Option<TestMode> = None;
+    let mut extra = Vec::new();
+    let mut impacted = false;
+    let mut args = flags.iter();
+    while let Some(flag) = args.next() {
+        let profile = match flag.as_str() {
+            "--fast" => Some("fast"),
+            "--bench" => Some("bench"),
+            "--full" => Some("ci"),
+            "--impacted" => {
+                impacted = true;
+                None
+            }
+            "--base" | "--suite" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.starts_with('-'))
+                    .ok_or_else(|| format!("`{flag}` needs a value"))?;
+                extra.extend([flag.clone(), value.clone()]);
+                None
+            }
+            other => return Err(format!("unknown `test` flag `{other}`")),
+        };
+        if let Some(profile) = profile {
+            if mode.is_some() || impacted {
+                return Err("choose one of --fast, --impacted, --bench or --full".into());
+            }
+            mode = Some(TestMode::Profile(profile));
+        }
+    }
+    if impacted {
+        if mode.is_some() {
+            return Err("choose one of --fast, --impacted, --bench or --full".into());
+        }
+        return Ok(TestMode::Impacted(extra));
+    }
+    if !extra.is_empty() {
+        return Err("--base and --suite need --impacted".into());
+    }
+    Ok(mode.unwrap_or(TestMode::Profile("fast")))
 }
 
 fn test_experimental_adapters(ci: &mut Ci) -> Result {
@@ -545,7 +671,35 @@ fn forbidden_tokens(code: &str) -> Vec<(usize, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{forbidden_tokens, hash_lines, strip_lean_comments_and_strings};
+    use super::{
+        TestMode, forbidden_tokens, hash_lines, strip_lean_comments_and_strings, test_mode,
+    };
+
+    fn mode(flags: &[&str]) -> Result<TestMode, String> {
+        test_mode(&flags.iter().map(|f| (*f).to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn test_modes_select_one_nextest_profile_or_the_impacted_run() {
+        assert_eq!(mode(&[]), Ok(TestMode::Profile("fast")));
+        assert_eq!(mode(&["--fast"]), Ok(TestMode::Profile("fast")));
+        assert_eq!(mode(&["--bench"]), Ok(TestMode::Profile("bench")));
+        assert_eq!(mode(&["--full"]), Ok(TestMode::Profile("ci")));
+        assert_eq!(mode(&["--impacted"]), Ok(TestMode::Impacted(Vec::new())));
+        assert_eq!(
+            mode(&["--impacted", "--base", "HEAD~1", "--suite", "rust"]),
+            Ok(TestMode::Impacted(
+                ["--base", "HEAD~1", "--suite", "rust"]
+                    .map(String::from)
+                    .to_vec()
+            ))
+        );
+        assert!(mode(&["--fast", "--full"]).is_err());
+        assert!(mode(&["--impacted", "--bench"]).is_err());
+        assert!(mode(&["--base", "HEAD"]).is_err());
+        assert!(mode(&["--impacted", "--base"]).is_err());
+        assert!(mode(&["--nope"]).is_err());
+    }
 
     fn scan(src: &str) -> Vec<(usize, &'static str)> {
         forbidden_tokens(&strip_lean_comments_and_strings(src))

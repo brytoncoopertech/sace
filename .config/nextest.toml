@@ -1,8 +1,10 @@
 # cargo-nextest configuration (https://nexte.st/docs/configuration/).
 #
-#   cargo nextest run --workspace                  # default: local dev loop
+#   cargo nextest run --workspace                  # default: local dev loop (skips benchmarks)
 #   cargo nextest run --workspace --profile fast   # pure-core inner loop, skips process-level E2E
+#   cargo nextest run --workspace --profile bench  # ONLY the multi-minute benchmark tests
 #   cargo nextest run --workspace --profile ci     # CI: run everything, JUnit report
+#   cargo xtask test --impacted                    # only the tests SACE's symbol graph says changed
 #
 # SACE tests are deterministic (seeded SplitMix64, BTreeMap everywhere), so no profile retries:
 # a test that passes on retry is a bug, not flakiness to paper over.
@@ -20,6 +22,10 @@ process-e2e = { max-threads = 2 }
 retries = 0
 fail-fast = true
 test-threads = "num-cpus"
+# Multi-minute latency / RSS benchmarks (`*_benchmark`, `*_benchmark_on_*`) run under
+# `--profile bench` and in CI (`--profile ci` has no default filter), never in the local default
+# loop.
+default-filter = "not test(/_benchmark($|_on_)/)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 status-level = "fail"
 final-status-level = "slow"
@@ -44,6 +50,9 @@ threads-required = 4
 [profile.ci]
 retries = 0
 fail-fast = false
+# Every profile inherits `[profile.default]`'s `default-filter`: CI explicitly runs EVERY test,
+# benchmarks included.
+default-filter = "all()"
 slow-timeout = { period = "60s", terminate-after = 3 }
 status-level = "fail"
 final-status-level = "slow"
@@ -77,3 +86,16 @@ final-status-level = "slow"
 failure-output = "immediate"
 success-output = "never"
 default-filter = "not (binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/))"
+
+# The benchmarks the default profile skips, one command away. Each one asserts wall-clock latency,
+# so they run serially with generous timeouts.
+[profile.bench]
+retries = 0
+fail-fast = false
+default-filter = "test(/_benchmark($|_on_)/)"
+test-threads = 1
+slow-timeout = { period = "300s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"

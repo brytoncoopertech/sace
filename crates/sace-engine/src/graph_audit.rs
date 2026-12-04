@@ -569,22 +569,49 @@ pub fn declared_callers(
     snapshot_id: &str,
     target: &SymbolVersion,
 ) -> Result<BTreeSet<SymbolId>, StoreError> {
-    let mut out = BTreeSet::new();
-    for keyword in [CALLS_DIRECTIVE, DYNAMIC_DIRECTIVE] {
-        for sv in store.grep_in_snapshot(snapshot_id, keyword, usize::MAX)? {
-            if !sv.alive || sv.symbol_id == target.symbol_id {
-                continue;
-            }
-            if symbol_declared_targets(&sv).iter().any(|d| {
-                *d == target.symbol_id
-                    || *d == target.display_name
-                    || tail_identifier(d) == target.display_name
-            }) {
-                out.insert(sv.symbol_id.clone());
+    Ok(DirectiveIndex::load(store, snapshot_id)?.callers_of(target))
+}
+
+/// Every live directive-bearing symbol of one snapshot with the targets it declares: the two
+/// snapshot-wide body greps of [`declared_callers`] done ONCE, then answering
+/// [`Self::callers_of`] for any number of targets (an impact walk asks for every symbol it
+/// visits).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectiveIndex {
+    declarers: BTreeMap<SymbolId, BTreeSet<String>>,
+}
+
+impl DirectiveIndex {
+    pub fn load(store: &dyn ObjectStore, snapshot_id: &str) -> Result<Self, StoreError> {
+        let mut declarers: BTreeMap<SymbolId, BTreeSet<String>> = BTreeMap::new();
+        for keyword in [CALLS_DIRECTIVE, DYNAMIC_DIRECTIVE] {
+            for sv in store.grep_in_snapshot(snapshot_id, keyword, usize::MAX)? {
+                if sv.alive {
+                    declarers
+                        .entry(sv.symbol_id.clone())
+                        .or_default()
+                        .extend(symbol_declared_targets(&sv).into_iter().map(str::to_owned));
+                }
             }
         }
+        Ok(Self { declarers })
     }
-    Ok(out)
+
+    /// Declarers (other than `target` itself) naming `target`, as [`declared_callers`].
+    pub fn callers_of(&self, target: &SymbolVersion) -> BTreeSet<SymbolId> {
+        self.declarers
+            .iter()
+            .filter(|(id, _)| **id != target.symbol_id)
+            .filter(|(_, targets)| {
+                targets.iter().any(|d| {
+                    *d == target.symbol_id
+                        || *d == target.display_name
+                        || tail_identifier(d) == target.display_name
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]

@@ -155,6 +155,12 @@ pub fn runner_filter_args(runner: &str, names: &BTreeSet<String>) -> Vec<String>
         "phpunit" => vec!["--filter".to_string(), alternation()],
         // Anchored, so `TestA` never also selects `TestAB` (`go test` matches substrings).
         "go" => vec!["-run".to_string(), format!("^({})$", alternation())],
+        // `cargo nextest run -E`: the whole test name, top-level or module-nested (`a::b::name`),
+        // never a `name_suffix` lookalike.
+        "nextest" => vec![
+            "-E".to_string(),
+            format!("test(/^(.*::)?({})$/)", alternation()),
+        ],
         // `quint test --match` is an unanchored JS regex: anchor it.
         "quint" => vec!["--match".to_string(), format!("^({})$", alternation())],
         // `swift test --filter` matches `<Target>.<Suite>/<method>` (XCTest) and
@@ -680,6 +686,19 @@ struct SuitePolicy<'a> {
     adapter: &'a dyn LanguageAdapter,
 }
 
+impl SuitePolicy<'_> {
+    /// Whether a suite's `match` globs make `path` a configured test file. Rust sources never
+    /// are: a Rust test is exactly a test-attributed function ([`classify_test_with`]), so a
+    /// suite glob over `crates/**/*.rs` adds no opaque tests and keeps library code library code.
+    fn suite_file(&self, path: &str) -> bool {
+        !crate::runner_port::has_ext(path, &["rs"])
+            && self
+                .scopes
+                .iter()
+                .any(|scope| !scope.matches.is_empty() && scope.contains(path))
+    }
+}
+
 impl ImpactPolicy for SuitePolicy<'_> {
     fn test_names(&self, sv: &SymbolVersion, path: &str) -> Option<Vec<String>> {
         if !sv.alive {
@@ -688,11 +707,7 @@ impl ImpactPolicy for SuitePolicy<'_> {
         if let Some((_, names)) = classify_test_with(Some(self.adapter), sv, path) {
             return Some(names);
         }
-        if self
-            .scopes
-            .iter()
-            .any(|scope| !scope.matches.is_empty() && scope.contains(path))
-        {
+        if self.suite_file(path) {
             // Configured test files can contain dynamic or adapter-opaque tests. An empty list
             // requires the runner to fall back unless it can select the entire file.
             if crate::runner_port::has_ext(path, &["py"])
@@ -727,11 +742,7 @@ impl ImpactPolicy for SuitePolicy<'_> {
     }
 
     fn test_path(&self, path: &str) -> bool {
-        is_test_path(path)
-            || self
-                .scopes
-                .iter()
-                .any(|scope| !scope.matches.is_empty() && scope.contains(path))
+        is_test_path(path) || self.suite_file(path)
     }
 
     fn probe_markers(&self) -> Vec<String> {
@@ -837,6 +848,34 @@ pub(crate) fn find_with_suites(
     let policy = SuitePolicy { scopes, adapter };
     impact::find_impacted_tests(store, snapshot, symbols, containers, &policy)
         .map(|plan| report(plan, false))
+}
+
+/// Impacted tests of committed `snapshot` (seeded by `symbols` and the members of
+/// `containers`) under the runner and `match` scopes of `suites`, rooted at the checkout `root`.
+pub fn find_impacted_tests_for_suites(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    snapshot: &str,
+    symbols: &BTreeSet<SymbolId>,
+    containers: &BTreeSet<ContainerId>,
+    suites: &[crate::repo_config::ResolvedSuite],
+    root: Option<&std::path::Path>,
+) -> Result<ImpactTestPlan, StoreError> {
+    let scopes: Vec<_> = suites
+        .iter()
+        .map(|suite| crate::runner_port::suite_scope(suite, root))
+        .collect();
+    find_with_suites(store, adapter, snapshot, symbols, containers, &scopes)
+}
+
+/// Whether suite `suite` covers repo-relative `path`: inside its `cwd` and, when it declares
+/// `match` globs, matched by one of them.
+pub fn suite_covers(
+    suite: &crate::repo_config::ResolvedSuite,
+    path: &str,
+    root: Option<&std::path::Path>,
+) -> bool {
+    crate::runner_port::suite_scope(suite, root).contains(path)
 }
 
 pub(crate) fn find_impacted_tests_in_tx(
@@ -1307,6 +1346,45 @@ mod tests {
                 ),
             ],
         )
+    }
+
+    #[test]
+    fn rust_suite_globs_over_sources_add_no_opaque_tests() {
+        let (store, snap) = store_of(rust_fixture());
+        let scope = SuiteScope {
+            cwd: String::new(),
+            matches: vec!["src/**/*.rs".into(), "tests/**/*.rs".into()],
+            allow_opaque: true,
+        };
+        let plan = find_with_suites(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["add_a"]),
+            &BTreeSet::new(),
+            &[scope],
+        )
+        .unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["mod_ta", "test_a"]);
+        // A seed in a matched library file that reaches no test selects nothing (no fallback).
+        let (store, snap) = store_of(rust_fixture());
+        let scope = SuiteScope {
+            cwd: String::new(),
+            matches: vec!["src/**/*.rs".into()],
+            allow_opaque: true,
+        };
+        let plan = find_with_suites(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["a2"]),
+            &BTreeSet::new(),
+            &[scope],
+        )
+        .unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(test_ids(&plan), ["mod_ta"]);
     }
 
     #[test]

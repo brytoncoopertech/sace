@@ -1,0 +1,25 @@
+# SACE's own repo facts (docs/REPO_CONFIG.md): the core test suites, so `find_impacted_tests`,
+# `run_tests(suite:)` and `sace impacted-tests` (`cargo xtask test --impacted`) can narrow them.
+
+[tests.rust]
+command = ["cargo", "nextest", "run", "--workspace"]
+match = ["crates/**/*.rs", "xtask/**/*.rs"]
+
+[tests.rs-adapter]
+command = ["cargo", "test", "--locked"]
+cwd = "adapters/rs"
+match = ["adapters/rs/**/*.rs"]
+
+[tests.ts-adapter]
+command = ["npm", "test"]
+cwd = "adapters/ts"
+match = ["adapters/ts/**"]
+
+[tests.py-adapter]
+command = ["python3", "-B", "-m", "unittest", "adapters/py/test_sace_adapter_py.py"]
+match = ["adapters/py/**"]
+
+[tests.quint]
+command = ["npm", "test"]
+cwd = "adapters/quint"
+match = ["adapters/quint/**", "models/**/*.qnt"]
